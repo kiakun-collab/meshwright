@@ -1,0 +1,54 @@
+[build-system]
+requires = ["hatchling>=1.26"]
+build-backend = "hatchling.build"
+
+[project]
+name = "meshwright"
+version = "0.1.0"
+description = "Guarded, receipted 3D asset edits for AI agents: GLB query/diff/edit and a safe headless Blender runner."
+readme = "README.md"
+requires-python = ">=3.11"
+license = "Apache-2.0 AND GPL-3.0-or-later"
+license-files = ["LICENSE", "LICENSES/*"]
+keywords = ["gltf", "glb", "blender", "bpy", "3d", "ai-agents", "agent-skills", "rigging", "animation"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3",
+    "Topic :: Multimedia :: Graphics :: 3D Modeling",
+]
+dependencies = ["numpy>=1.24"]
+
+[project.optional-dependencies]
+images = ["pillow>=10"]
+bpy-stubs = ["fake-bpy-module>=20250101"]
+
+[project.scripts]
+meshwright = "meshwright.cli.main:main"
+mw = "meshwright.cli.main:main"
+
+[project.urls]
+Repository = "https://github.com/kiakun-collab/meshwright"
+
+[dependency-groups]
+dev = ["pytest>=8", "ruff>=0.8"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/meshwright"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = ["blender: needs a Blender 5.x executable (skipped when none is found)"]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 120
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B"]
+ignore = ["E731", "B905"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["meshwright"]
+known-local-folder = ["conftest", "build"]
