@@ -140,4 +140,4 @@ def test_bad_path_and_input_overwrite_are_blocked(tmp_path, capsys, report):
 def test_topic_options_are_validated(capsys):
     assert main(["q", str(HUMANOID), "bones", "--clip", "walk"]) == EXIT_BLOCKED
     assert "--clip" in capsys.readouterr().err
-    assert main(["q", str(HUMANOID), "--diff", str(HUMANOID), "bones"]) == EXIT_BLOCKED
+    assert main(["q", str(HUMANOID), "bones", "--diff", str(HUMANOID)]) == EXIT_BLOCKED
