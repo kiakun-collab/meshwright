@@ -30,6 +30,7 @@ mw = "meshwright.cli.main:main"
 
 [project.urls]
 Repository = "https://github.com/kiakun-collab/meshwright"
+Issues = "https://github.com/kiakun-collab/meshwright/issues"
 
 [dependency-groups]
 dev = ["pytest>=8", "ruff>=0.8"]

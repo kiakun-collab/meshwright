@@ -2,7 +2,7 @@
 
 **Guarded, receipted 3D asset edits for AI agents.**
 
-[中文说明](README.zh-CN.md)
+[中文说明](https://github.com/kiakun-collab/meshwright/blob/main/README.zh-CN.md)
 
 AI coding agents are good at writing a quick Python or `bpy` script to poke at a 3D
 model. They are bad at noticing that the script also renumbered the vertices,
@@ -20,7 +20,7 @@ Python package that makes the common jobs boring and checkable:
   timeout that kills the whole process tree, a log per run, and exit codes that tell
   "your input was refused" apart from "Blender crashed".
 
-It ships with an [Agent Skill](skills/meshwright/SKILL.md) that tells an agent
+It ships with an [Agent Skill](https://github.com/kiakun-collab/meshwright/blob/main/skills/meshwright/SKILL.md) that tells an agent
 when to reach for each command.
 
 ```console
@@ -89,7 +89,7 @@ mw blender run work/fix.py --timeout 300 --out-dir work -- in.glb out.glb result
 
 Inside the script, `import meshwright.bpy_ops` gives helpers that read back what they
 wrote: GLB import/export with a fingerprint check, slotted-action F-curves, shape keys,
-vertex-group weights, normals, EEVEE previews. More in [`examples/`](examples/).
+vertex-group weights, normals, EEVEE previews. More in [`examples/`](https://github.com/kiakun-collab/meshwright/tree/main/examples).
 
 ## How the guard works
 
@@ -177,10 +177,10 @@ MESHWRIGHT_BLENDER=/path/to/blender pytest -m blender
 
 meshwright is licensed by directory:
 
-- Everything except `src/meshwright/bpy_ops/` is **Apache-2.0** ([LICENSE](LICENSE)).
+- Everything except `src/meshwright/bpy_ops/` is **Apache-2.0** ([LICENSE](https://github.com/kiakun-collab/meshwright/blob/main/LICENSE)).
   This includes the GLB tools, the CLI and the Blender runner, none of which import `bpy`.
 - `src/meshwright/bpy_ops/` (code that runs inside Blender and calls its Python API) is
-  **GPL-3.0-or-later** ([LICENSES/GPL-3.0-or-later.txt](LICENSES/GPL-3.0-or-later.txt)),
+  **GPL-3.0-or-later** ([LICENSES/GPL-3.0-or-later.txt](https://github.com/kiakun-collab/meshwright/blob/main/LICENSES/GPL-3.0-or-later.txt)),
   in line with the Blender Foundation's position on scripts that use `bpy`.
 
 Each source file carries an SPDX header. This is not legal advice.
