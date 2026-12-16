@@ -882,12 +882,62 @@ def test_mcp_protocol_handshake_and_glb_query():
     assert glb_resp["result"]["isError"] is False
     assert json.loads(glb_resp["result"]["content"][0]["text"])[0]["name"] == "smile"
 
-    # Verify both newline-delimited and Content-Length framing round-trips.
+    # Verify both newline-delimited and Content-Length framing round-trips (including multi-header & UTF-8).
     buf = io.BytesIO()
     mcp_server._write_message(buf, {"jsonrpc": "2.0", "id": 9, "method": "ping"}, framed=True)
     buf.seek(0)
     msg, framed = mcp_server._read_message(buf)
     assert framed is True and msg["id"] == 9
+
+    payload = json.dumps({"jsonrpc": "2.0", "id": 10, "method": "ping", "note": "中文测试"}, ensure_ascii=False).encode(
+        "utf-8"
+    )
+    multi_hdr = (
+        b"Content-Type: application/vscode-jsonrpc; charset=utf-8\r\n"
+        + f"Content-Length: {len(payload)}\r\n\r\n".encode("ascii")
+        + payload
+    )
+    msg2, framed2 = mcp_server._read_message(io.BytesIO(multi_hdr))
+    assert framed2 is True and msg2["id"] == 10 and msg2["note"] == "中文测试"
+
+    # Malformed framed payload raises _FrameParseError with framed=True to keep framing in sync.
+    bad_framed = b"Content-Length: 9\r\n\r\n{bad json"
+    with pytest.raises(mcp_server._FrameParseError) as exc_info:
+        mcp_server._read_message(io.BytesIO(bad_framed))
+    assert exc_info.value.framed is True
+
+    # Non-dict requests / non-dict params never crash; notifications without 'id' never reply.
+    assert mcp_server.handle_jsonrpc([])["error"]["code"] == -32600
+    assert mcp_server.handle_jsonrpc(123)["error"]["code"] == -32600
+    bad_params = mcp_server.handle_jsonrpc({"jsonrpc": "2.0", "id": 11, "method": "ping", "params": []})
+    assert bad_params["error"]["code"] == -32602
+    assert mcp_server.handle_jsonrpc({"jsonrpc": "2.0", "method": "tools/list"}) is None
+
+    # Invalid enum values for scene_check and scene_look return isError=True instead of silently falling back.
+    bad_chk = mcp_server.handle_jsonrpc(
+        {
+            "jsonrpc": "2.0",
+            "id": 12,
+            "method": "tools/call",
+            "params": {"name": "scene_check", "arguments": {"check": "bogus_check"}},
+        }
+    )
+    assert bad_chk["result"]["isError"] is True
+    bad_look = mcp_server.handle_jsonrpc(
+        {
+            "jsonrpc": "2.0",
+            "id": 13,
+            "method": "tools/call",
+            "params": {"name": "scene_look", "arguments": {"kind": "bogus_kind", "output_path": "x.png"}},
+        }
+    )
+    assert bad_look["result"]["isError"] is True
+
+    # Non-dict --params to `mw scene preset` fails cleanly with EXIT_BLOCKED.
+    assert mw_main(["scene", "preset", "-", "light", "--params", "[1,2]"]) == EXIT_BLOCKED
+
+    # `mw mcp --blend` on a nonexistent file fails cleanly with EXIT_BLOCKED.
+    assert mw_main(["mcp", "--blend", str(humanoid.parent / "does_not_exist_12345.blend")]) == EXIT_BLOCKED
 
 
 @pytest.mark.blender
@@ -1117,8 +1167,9 @@ def test_mcp_stdio_live_blender_and_repl(tmp_path):
         proc.wait(timeout=15)
     assert proc.returncode == 0
 
-    # 2. Test `mw scene repl` streaming JSONL pipe
-    repl_env = {**os.environ, "MESHWRIGHT_DAEMON_STATE": str(tmp_path / "repl_daemon.json")}
+    # 2. Test `mw scene repl --stop-on-exit` streaming JSONL pipe
+    repl_state = tmp_path / "repl_daemon.json"
+    repl_env = {**os.environ, "MESHWRIGHT_DAEMON_STATE": str(repl_state)}
     repl_in = (
         json.dumps({"op": "scene.new"})
         + "\n"
@@ -1128,7 +1179,7 @@ def test_mcp_stdio_live_blender_and_repl(tmp_path):
         + "\n"
     )
     p_repl = subprocess.run(
-        [sys.executable, "-m", "meshwright", "scene", "repl", "--idle-timeout", "30"],
+        [sys.executable, "-m", "meshwright", "scene", "repl", "--idle-timeout", "30", "--stop-on-exit"],
         input=repl_in,
         capture_output=True,
         text=True,
@@ -1139,6 +1190,269 @@ def test_mcp_stdio_live_blender_and_repl(tmp_path):
     lines = [json.loads(ln) for ln in p_repl.stdout.strip().splitlines()]
     assert len(lines) == 3 and all(ln["status"] == "ok" for ln in lines)
     assert any(o["name"] == "ReplBox" for o in lines[2]["steps"][0]["result"]["objects"])
-    from meshwright.blender.daemon import stop_daemon
+    from meshwright.blender.daemon import daemon_status, stop_daemon
 
-    stop_daemon(tmp_path / "repl_daemon.json")
+    assert daemon_status(repl_state)["running"] is False
+    stop_daemon(repl_state)
+
+
+@pytest.mark.blender
+@requires_blender
+def test_tier2_qa_regressions_physics_rigs_and_mcp(tmp_path):
+    """Regression suite covering all QA findings: orbit aim, follow_path 3-pt NURBS, top_chiaroscuro cyan,
+    light.rig non-destructive validation, scatter stack/surface precision, material overrides, and MCP diff safety.
+    """
+    import os
+    import subprocess
+    import sys
+
+    from meshwright.blender.daemon import exec_via_daemon, stop_daemon
+
+    state_file = tmp_path / "qa_reg_daemon.json"
+    blend_a = tmp_path / "diff_a.blend"
+    blend_b = tmp_path / "diff_b.blend"
+
+    try:
+        # Build scene & test presets + physical invariants
+        code, env = exec_via_daemon(
+            [
+                {"op": "scene.new"},
+                {
+                    "op": "object.create",
+                    "kind": "cube",
+                    "name": "Table",
+                    "location": [0, 0, 0.4],
+                    "scale": [1.5, 0.8, 0.4],
+                },
+                {
+                    "op": "object.create",
+                    "kind": "cylinder",
+                    "name": "Chip",
+                    "location": [0, 0, 0.82],
+                    "scale": [0.05, 0.05, 0.01],
+                },
+                {"op": "light.rig", "preset": "top_chiaroscuro", "target": "Table", "clear_existing": True},
+                {
+                    "op": "camera.rig",
+                    "preset": "orbit_shot",
+                    "target": "Table",
+                    "name": "OrbitCam",
+                    "frame_start": 1,
+                    "frame_end": 24,
+                },
+                {
+                    "op": "camera.rig",
+                    "preset": "follow_path",
+                    "target": "Table",
+                    "name": "PathCam",
+                    "frame_start": 1,
+                    "frame_end": 24,
+                    "activate": False,
+                },
+                {
+                    "op": "camera.rig",
+                    "preset": "pan_sweep",
+                    "target": "Table",
+                    "name": "PanCam",
+                    "frame_start": 1,
+                    "frame_end": 24,
+                    "activate": False,
+                },
+                {"op": "object.scatter", "source": "Chip", "mode": "stack", "count": 3, "prefix": "StkChip"},
+                {
+                    "op": "object.scatter",
+                    "source": "Chip",
+                    "mode": "surface",
+                    "count": 4,
+                    "on_surface": "Table",
+                    "random_scale": [0.8, 1.4],
+                    "prefix": "SrfChip",
+                },
+                {"op": "material.preset", "preset": "concrete", "name": "RedConcrete", "color": "#FF0000"},
+                {"op": "material.preset", "preset": "wood", "name": "BlueWood", "color": "#0000FF"},
+                {"op": "material.preset", "preset": "emissive_strip", "name": "RoughEmit", "roughness": 0.85},
+                {"op": "material.preset", "preset": "brushed_metal", "name": "SmoothMetal", "roughness": 0.1},
+                {"op": "scene.info", "detailed": True},
+            ],
+            session=True,
+            save_out=blend_a,
+            state_path=state_file,
+        )
+        assert code == EXIT_OK, env
+        info = next(s["result"] for s in env["steps"] if s["op"] == "scene.info")
+        objs = {o["name"]: o for o in info["objects"]}
+
+        # 1. pan_sweep should not leak PanCam_Target
+        assert "PanCam_Target" not in objs
+
+        # 2. top_chiaroscuro default key light must be cool cyan (B > R), not warm orange
+        key_lt = next(lt for lt in info["lights"] if lt["name"] == "Rig_OverheadKey")
+        assert key_lt["color"][2] > key_lt["color"][0], f"Expected cyan light, got {key_lt['color']}"
+
+        # 3. light.rig invalid preset with clear_existing=True must NOT delete existing lights
+        bad_c, _ = exec_via_daemon(
+            [{"op": "light.rig", "preset": "bogus_light_rig", "clear_existing": True}],
+            session=True,
+            state_path=state_file,
+        )
+        assert bad_c == EXIT_BLOCKED
+        ok_c, after_bad = exec_via_daemon([{"op": "scene.info"}], session=True, state_path=state_file)
+        assert ok_c == EXIT_OK and len(after_bad["steps"][0]["result"]["lights"]) >= 2
+
+        # 4. stack first duplicate must sit strictly above Chip (not overlapping at base Z)
+        assert objs["StkChip_00"]["location"][2] > objs["Chip"]["location"][2] + 0.01
+
+        # 5. surface scatter with random_scale must sit flush on Table top_z (~0.8) within 1e-3
+        table_top = objs["Table"]["world_bbox"]["max"][2]
+        for idx in range(4):
+            srf = objs[f"SrfChip_{idx:02d}"]
+            assert abs(srf["world_bbox"]["min"][2] - table_top) < 1e-3, (
+                f"SrfChip_{idx:02d} bottom {srf['world_bbox']['min'][2]} != table_top {table_top}"
+            )
+
+        # 6. orbit_shot & follow_path animation check via spatial.visibility & frame 24 evaluation
+        c_vis1, e_vis1 = exec_via_daemon(
+            [
+                {"op": "scene.timeline", "frame_current": 1},
+                {"op": "spatial.visibility", "objects": "Table", "camera": "OrbitCam", "check_occlusion": False},
+                {"op": "scene.timeline", "frame_current": 24},
+                {"op": "spatial.visibility", "objects": "Table", "camera": "OrbitCam", "check_occlusion": False},
+                {"op": "spatial.visibility", "objects": "Table", "camera": "PathCam", "check_occlusion": False},
+                {"op": "spatial.bounds", "objects": "PathCam"},
+            ],
+            session=True,
+            save_out=blend_b,
+            state_path=state_file,
+        )
+        assert c_vis1 == EXIT_OK, e_vis1
+        assert e_vis1["steps"][1]["result"]["objects"][0]["in_frame"] is True
+        assert e_vis1["steps"][3]["result"]["objects"][0]["in_frame"] is True
+        assert e_vis1["steps"][4]["result"]["objects"][0]["in_frame"] is True
+        # PathCam at frame 24 must still be elevated (not crashed into Z=0 floor)
+        path_cam_f24 = e_vis1["steps"][5]["result"]["objects"][0]
+        assert path_cam_f24["center"][2] > 0.5, f"PathCam fell to floor: {path_cam_f24}"
+    finally:
+        stop_daemon(state_file)
+
+    # 7. Real `mw mcp` subprocess: survives `[]` invalid request, supports create+dolly+dof, and diff preserves session
+    mcp_env = {**os.environ, "MESHWRIGHT_DAEMON_STATE": str(tmp_path / "qa_mcp_daemon.json")}
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "meshwright", "mcp", "--stop-on-exit", "--idle-timeout", "60"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=mcp_env,
+    )
+    assert proc.stdin and proc.stdout
+
+    def send(raw: bytes) -> dict:
+        proc.stdin.write(raw)
+        proc.stdin.flush()
+        return json.loads(proc.stdout.readline().decode("utf-8"))
+
+    try:
+        # Non-dict JSON must return -32600 and NOT crash the server
+        r_bad = send(b"[]\n")
+        assert r_bad["error"]["code"] == -32600
+        r_ping = send((json.dumps({"jsonrpc": "2.0", "id": 1, "method": "ping"}) + "\n").encode("utf-8"))
+        assert r_ping["result"] == {}
+
+        # Create unsaved in-memory object + create camera with dolly & dof in one call
+        r_setup = send(
+            (
+                json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 2,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "scene_apply",
+                            "arguments": {
+                                "ops": [
+                                    {"op": "scene.new"},
+                                    {
+                                        "op": "object.create",
+                                        "kind": "cube",
+                                        "name": "UnsavedHero",
+                                        "location": [0, 0, 1],
+                                    },
+                                ]
+                            },
+                        },
+                    }
+                )
+                + "\n"
+            ).encode("utf-8")
+        )
+        assert r_setup["result"]["isError"] is False
+
+        r_cam = send(
+            (
+                json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 3,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "scene_camera",
+                            "arguments": {
+                                "create": True,
+                                "name": "HeroCam",
+                                "location": [0, -5, 1.5],
+                                "aim": "UnsavedHero",
+                                "dolly": 0.5,
+                                "dof": {"enabled": True, "focus_object": "UnsavedHero", "fstop": 2.8},
+                            },
+                        },
+                    }
+                )
+                + "\n"
+            ).encode("utf-8")
+        )
+        assert r_cam["result"]["isError"] is False
+        cam_env = json.loads(r_cam["result"]["content"][0]["text"])
+        assert cam_env["steps_executed"] == 2  # camera.create + camera.move
+
+        # Run scene_checkpoint(action="diff") and verify UnsavedHero is preserved in RAM afterwards!
+        r_diff = send(
+            (
+                json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 4,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "scene_checkpoint",
+                            "arguments": {
+                                "action": "diff",
+                                "before_blend": str(blend_a),
+                                "after_blend": str(blend_b),
+                            },
+                        },
+                    }
+                )
+                + "\n"
+            ).encode("utf-8")
+        )
+        assert r_diff["result"]["isError"] is False
+
+        r_info = send(
+            (
+                json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 5,
+                        "method": "tools/call",
+                        "params": {"name": "scene_info", "arguments": {}},
+                    }
+                )
+                + "\n"
+            ).encode("utf-8")
+        )
+        assert r_info["result"]["isError"] is False
+        live_objs = [o["name"] for o in json.loads(r_info["result"]["content"][0]["text"])["objects"]]
+        assert "UnsavedHero" in live_objs, f"diff clobbered live session! objects={live_objs}"
+    finally:
+        proc.stdin.close()
+        proc.wait(timeout=15)
+    assert proc.returncode == 0

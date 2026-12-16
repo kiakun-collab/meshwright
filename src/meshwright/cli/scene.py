@@ -24,7 +24,7 @@ from meshwright.blender.daemon import (
 from meshwright.blender.runner import run_script
 from meshwright.blender.scene_diff import compare_scene_infos
 from meshwright.errors import CheckError
-from meshwright.result import EXIT_BLOCKED, EXIT_OK
+from meshwright.result import EXIT_BLOCKED, EXIT_ERROR, EXIT_OK
 
 SCENE_ENGINE = Path(__file__).resolve().parents[1] / "bpy_ops" / "scene_engine.py"
 
@@ -1242,6 +1242,7 @@ def add_arguments(parser) -> None:
     rp.add_argument("--blend", type=Path, help="preload this .blend into memory on startup")
     rp.add_argument("--blender", type=Path, help="Blender executable")
     rp.add_argument("--idle-timeout", type=float, default=DEFAULT_IDLE_TIMEOUT)
+    rp.add_argument("--stop-on-exit", action="store_true", help="shut down the warm daemon when stdin closes")
 
 
 def _cmd_verbs(args) -> int:
@@ -2072,7 +2073,11 @@ def _cmd_preset(args) -> int:
     in_session = args.session or args.blend is None or str(args.blend) == "-"
     if args.out is None and not in_session:
         raise CheckError("MISSING_OUT", "--out is required unless using --session or '-'", "blocked")
-    extra = _parse_json_arg(args.params, "--params") or {}
+    extra = _parse_json_arg(args.params, "--params")
+    if extra is None:
+        extra = {}
+    elif not isinstance(extra, dict):
+        raise CheckError("INVALID_PARAMS", "--params must be a JSON object", "blocked")
     target: Any = None
     if args.target:
         target = _parse_target(args.target[0]) if len(args.target) == 1 else list(args.target)
@@ -2141,42 +2146,52 @@ def _cmd_preset(args) -> int:
 
 
 def _cmd_repl(args) -> int:
-    start_daemon(blender_bin=args.blender, idle_timeout=args.idle_timeout, blend_file=args.blend)
-    for raw_line in sys.stdin:
-        line = raw_line.strip()
-        if not line:
-            continue
-        try:
-            req = json.loads(line)
-        except ValueError as exc:
-            print(json.dumps({"status": "blocked", "code": "INVALID_JSON", "error": str(exc)}), flush=True)
-            continue
-        if isinstance(req, list):
-            ops, bf, in_session, save_out, use_gpu = req, None, True, None, False
-        elif isinstance(req, dict) and "op" in req:
-            ops, bf, in_session, save_out, use_gpu = [req], None, True, None, False
-        elif isinstance(req, dict):
-            ops = req.get("ops") or []
-            bf = req.get("blend_file")
-            in_session = bool(req.get("session", bf is None))
-            save_out = req.get("save_out")
-            use_gpu = bool(req.get("use_gpu", False))
-        else:
-            print(
-                json.dumps({"status": "blocked", "code": "INVALID_SPEC", "error": "Expected JSON object or list"}),
-                flush=True,
-            )
-            continue
-        _, env = exec_via_daemon(
-            ops,
-            blend_file=bf,
-            session=in_session,
-            save_out=save_out,
-            use_gpu=use_gpu,
-            blender_bin=args.blender,
-            idle_timeout=args.idle_timeout,
+    started = start_daemon(blender_bin=args.blender, idle_timeout=args.idle_timeout, blend_file=args.blend)
+    if not started.get("ok"):
+        print(
+            f"{started.get('status', 'error')}  {started.get('code', 'DAEMON_ERROR')} {started.get('error', '')}",
+            file=sys.stderr,
         )
-        print(json.dumps(env, ensure_ascii=False, separators=(",", ":")), flush=True)
+        return EXIT_BLOCKED if started.get("status") == "blocked" else EXIT_ERROR
+    try:
+        for raw_line in sys.stdin:
+            line = raw_line.strip()
+            if not line:
+                continue
+            try:
+                req = json.loads(line)
+            except ValueError as exc:
+                print(json.dumps({"status": "blocked", "code": "INVALID_JSON", "error": str(exc)}), flush=True)
+                continue
+            if isinstance(req, list):
+                ops, bf, in_session, save_out, use_gpu = req, None, True, None, False
+            elif isinstance(req, dict) and "op" in req:
+                ops, bf, in_session, save_out, use_gpu = [req], None, True, None, False
+            elif isinstance(req, dict):
+                ops = req.get("ops") or []
+                bf = req.get("blend_file")
+                in_session = bool(req.get("session", bf is None))
+                save_out = req.get("save_out")
+                use_gpu = bool(req.get("use_gpu", False))
+            else:
+                print(
+                    json.dumps({"status": "blocked", "code": "INVALID_SPEC", "error": "Expected JSON object or list"}),
+                    flush=True,
+                )
+                continue
+            _, env = exec_via_daemon(
+                ops,
+                blend_file=bf,
+                session=in_session,
+                save_out=save_out,
+                use_gpu=use_gpu,
+                blender_bin=args.blender,
+                idle_timeout=args.idle_timeout,
+            )
+            print(json.dumps(env, ensure_ascii=False, separators=(",", ":")), flush=True)
+    finally:
+        if getattr(args, "stop_on_exit", False):
+            stop_daemon()
     return EXIT_OK
 
 

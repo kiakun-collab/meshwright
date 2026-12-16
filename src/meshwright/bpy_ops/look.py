@@ -77,7 +77,8 @@ _PRESET_VIEW_DIRS: dict[str, tuple[float, float, float]] = {
 
 def _draw_label(canvas: np.ndarray, x: int, y: int, text: str, *, scale: int = 2) -> None:
     h, w, _ = canvas.shape
-    label = text.upper()[:32]
+    cleaned = "".join(ch if ch in _FONT_5X7 else " " for ch in text.upper())
+    label = " ".join(cleaned.split())[:32] or "VIEW"
     pad = 4
     box_w = len(label) * 6 * scale + pad * 2
     box_h = 7 * scale + pad * 2

@@ -25,7 +25,7 @@ Install: `pip install meshwright` (or `uv tool install meshwright`). Check with 
 | know what changed between two versions | `mw diff a.glb b.glb` | comparing file hashes or eyeballing renders |
 | change skin weights, add bones, write tracks, zero a morph | `mw edit <op>` or `meshwright.glb.Edit` | importing into Blender and re-exporting |
 | anything that needs Blender (camera moves, rendering, modeling, lights, materials, modifiers, anim, physics, IO) | `mw scene <action>` or `mw scene apply --spec ops.json` | writing throwaway `bpy` scripts |
-| custom Blender Python scripts that go beyond the 65 built-in verbs | `mw blender new` → `check` → `run` | `blender -b --python-expr ...` |
+| custom Blender Python scripts that go beyond the 80 built-in verbs | `mw blender new` → `check` → `run` | `blender -b --python-expr ...` |
 
 Re-exporting through Blender rewrites the whole file (vertex order, accessors,
 materials). If the change can be expressed on the GLB directly, do it with `mw edit`

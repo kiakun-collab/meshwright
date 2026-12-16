@@ -15,10 +15,16 @@ from pathlib import Path
 from typing import Any
 
 from meshwright import __version__
-from meshwright.blender.daemon import DEFAULT_IDLE_TIMEOUT, exec_via_daemon, start_daemon, stop_daemon
+from meshwright.blender.daemon import (
+    DEFAULT_IDLE_TIMEOUT,
+    daemon_status,
+    exec_via_daemon,
+    start_daemon,
+    stop_daemon,
+)
 from meshwright.blender.scene_diff import compare_scene_infos
 from meshwright.cli.scene import VERB_CATALOG
-from meshwright.result import EXIT_OK
+from meshwright.result import EXIT_BLOCKED, EXIT_ERROR, EXIT_OK
 
 PROTOCOL_VERSION = "2024-11-05"
 
@@ -119,6 +125,10 @@ TOOLS: tuple[dict[str, Any], ...] = (
                 "orbit_distance": {"type": "number"},
                 "lens": {"type": "number"},
                 "fov_deg": {"type": "number"},
+                "dof": {
+                    "type": "object",
+                    "description": "Depth of field settings: {enabled, focus_object, focus_distance, fstop}",
+                },
                 "frame_objects": {"type": "array", "items": {"type": "string"}},
                 "render_out": {"type": "string", "description": "Optional PNG path to render right after moving."},
                 "engine": {"type": "string", "enum": ["eevee", "cycles", "workbench"]},
@@ -314,32 +324,33 @@ def _call_tool(
     if name == "scene_camera":
         bf = args.get("blend_file")
         ops: list[dict[str, Any]] = []
+        rel_mv_keys = (
+            "delta",
+            "dolly",
+            "truck",
+            "pedestal",
+            "pan_deg",
+            "tilt_deg",
+            "roll_deg",
+            "orbit_target",
+            "orbit_azimuth_deg",
+            "orbit_elevation_deg",
+            "orbit_distance",
+        )
         if args.get("create"):
             step: dict[str, Any] = {"op": "camera.create", "name": args.get("name") or "Camera", "activate": True}
-            for k in ("location", "aim", "lens", "fov_deg"):
+            for k in ("location", "aim", "lens", "fov_deg", "dof"):
                 if k in args:
                     step[k] = args[k]
             ops.append(step)
+            rel_mv = {k: args[k] for k in rel_mv_keys if k in args}
+            if rel_mv:
+                ops.append({"op": "camera.move", "name": step["name"], **rel_mv})
         else:
-            if any(k in args for k in ("lens", "fov_deg")):
-                cfg = {"op": "camera.set", **{k: args[k] for k in ("name", "lens", "fov_deg") if k in args}}
+            if any(k in args for k in ("lens", "fov_deg", "dof")):
+                cfg = {"op": "camera.set", **{k: args[k] for k in ("name", "lens", "fov_deg", "dof") if k in args}}
                 ops.append(cfg)
-            mv_keys = (
-                "name",
-                "location",
-                "delta",
-                "dolly",
-                "truck",
-                "pedestal",
-                "pan_deg",
-                "tilt_deg",
-                "roll_deg",
-                "aim",
-                "orbit_target",
-                "orbit_azimuth_deg",
-                "orbit_elevation_deg",
-                "orbit_distance",
-            )
+            mv_keys = ("name", "location", "aim", *rel_mv_keys)
             mv = {k: args[k] for k in mv_keys if k in args}
             if mv and set(mv) != {"name"}:
                 ops.append({"op": "camera.move", **mv})
@@ -383,7 +394,7 @@ def _call_tool(
 
     if name == "scene_check":
         bf = args.get("blend_file")
-        kind = str(args["check"]).lower()
+        kind = str(args.get("check", "")).lower()
         if kind == "bounds":
             step = {"op": "spatial.bounds", **({"objects": args["objects"]} if "objects" in args else {})}
         elif kind == "clash":
@@ -394,12 +405,16 @@ def _call_tool(
                 step["group_b"] = args["against"]
         elif kind == "clearance":
             step = {"op": "spatial.clearance", "object_a": args["object_a"], "object_b": args["object_b"]}
-        else:
+        elif kind == "visibility":
             step = {"op": "spatial.visibility", "check_occlusion": bool(args.get("check_occlusion", True))}
             if "objects" in args:
                 step["objects"] = args["objects"]
             if "camera" in args:
                 step["camera"] = args["camera"]
+        else:
+            return True, {
+                "error": f"Unknown check '{kind}' (use bounds, clash, clearance, or visibility)",
+            }
         code, env = exec_via_daemon(
             [step],
             blend_file=bf,
@@ -426,7 +441,7 @@ def _call_tool(
                 step["tile_width"] = args["width"]
             if "height" in args:
                 step["tile_height"] = args["height"]
-        else:
+        elif kind == "sheet":
             step = {"op": "look.sheet", "output_path": args["output_path"]}
             for k in ("target", "cameras", "views", "mode", "samples", "frame"):
                 if k in args:
@@ -435,6 +450,8 @@ def _call_tool(
                 step["tile_width"] = args["width"]
             if "height" in args:
                 step["tile_height"] = args["height"]
+        else:
+            return True, {"error": f"Unknown look kind '{kind}' (use at, sheet, or turntable)"}
         code, env = exec_via_daemon(
             [step],
             blend_file=bf,
@@ -446,25 +463,47 @@ def _call_tool(
         return code != EXIT_OK, env["steps"][0]["result"] if code == EXIT_OK and env.get("steps") else env
 
     if name == "scene_checkpoint":
-        act = str(args["action"]).lower()
+        act = str(args.get("action", "")).lower()
         if act == "diff":
-            c1, e1 = exec_via_daemon(
-                [{"op": "scene.info", "detailed": True}],
-                blend_file=args["before_blend"],
-                blender_bin=blender_bin,
-                idle_timeout=idle_timeout,
-            )
-            if c1 != EXIT_OK:
-                return True, e1
-            c2, e2 = exec_via_daemon(
-                [{"op": "scene.info", "detailed": True}],
-                blend_file=args["after_blend"],
-                blender_bin=blender_bin,
-                idle_timeout=idle_timeout,
-            )
-            if c2 != EXIT_OK:
-                return True, e2
-            return False, compare_scene_infos(e1["steps"][0]["result"], e2["steps"][0]["result"])
+            had_session = bool(daemon_status().get("running"))
+            backup_name = "__mw_internal_diff_backup__"
+            backed_up = False
+            if had_session:
+                bc, _ = exec_via_daemon(
+                    [{"op": "session.checkpoint", "name": backup_name}],
+                    session=True,
+                    auto_start=False,
+                    blender_bin=blender_bin,
+                    idle_timeout=idle_timeout,
+                )
+                backed_up = bc == EXIT_OK
+            try:
+                c1, e1 = exec_via_daemon(
+                    [{"op": "scene.info", "detailed": True}],
+                    blend_file=args["before_blend"],
+                    blender_bin=blender_bin,
+                    idle_timeout=idle_timeout,
+                )
+                if c1 != EXIT_OK:
+                    return True, e1
+                c2, e2 = exec_via_daemon(
+                    [{"op": "scene.info", "detailed": True}],
+                    blend_file=args["after_blend"],
+                    blender_bin=blender_bin,
+                    idle_timeout=idle_timeout,
+                )
+                if c2 != EXIT_OK:
+                    return True, e2
+                return False, compare_scene_infos(e1["steps"][0]["result"], e2["steps"][0]["result"])
+            finally:
+                if backed_up:
+                    exec_via_daemon(
+                        [{"op": "session.rollback", "name": backup_name}],
+                        session=True,
+                        auto_start=False,
+                        blender_bin=blender_bin,
+                        idle_timeout=idle_timeout,
+                    )
         if act == "save_blend":
             code, env = exec_via_daemon(
                 [],
@@ -488,16 +527,40 @@ def _call_tool(
     return True, {"error": f"Unknown tool: {name}"}
 
 
+class _FrameParseError(ValueError):
+    def __init__(self, message: str, *, framed: bool) -> None:
+        super().__init__(message)
+        self.framed = framed
+
+
 def handle_jsonrpc(
-    req: dict[str, Any],
+    req: Any,
     *,
     blender_bin: Path | None = None,
     idle_timeout: float = DEFAULT_IDLE_TIMEOUT,
 ) -> dict[str, Any] | None:
     """Process one MCP JSON-RPC 2.0 request and return a response dict (or None for notifications)."""
+    if not isinstance(req, dict):
+        return {
+            "jsonrpc": "2.0",
+            "id": None,
+            "error": {"code": -32600, "message": "Invalid Request: expected JSON object"},
+        }
+
     method = req.get("method")
+    is_notification = "id" not in req
     req_id = req.get("id")
-    params = req.get("params") or {}
+    if is_notification or (isinstance(method, str) and method.startswith("notifications/")):
+        return None
+
+    raw_params = req.get("params")
+    if raw_params is not None and not isinstance(raw_params, dict):
+        return {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "error": {"code": -32602, "message": "Invalid params: expected JSON object"},
+        }
+    params = raw_params or {}
 
     if method == "initialize":
         client_ver = params.get("protocolVersion") or PROTOCOL_VERSION
@@ -510,15 +573,20 @@ def handle_jsonrpc(
                 "serverInfo": {"name": "meshwright", "version": __version__},
             },
         }
-    if method and method.startswith("notifications/"):
-        return None
     if method == "ping":
         return {"jsonrpc": "2.0", "id": req_id, "result": {}}
     if method == "tools/list":
         return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": list(TOOLS)}}
     if method == "tools/call":
         tname = str(params.get("name", ""))
-        targs = params.get("arguments") or {}
+        raw_targs = params.get("arguments")
+        if raw_targs is not None and not isinstance(raw_targs, dict):
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": -32602, "message": "Invalid params: tool arguments must be a JSON object"},
+            }
+        targs = raw_targs or {}
         try:
             is_err, data = _call_tool(tname, targs, blender_bin=blender_bin, idle_timeout=idle_timeout)
         except Exception as exc:  # noqa: BLE001
@@ -531,8 +599,6 @@ def handle_jsonrpc(
                 "isError": is_err,
             },
         }
-    if req_id is None:
-        return None
     return {
         "jsonrpc": "2.0",
         "id": req_id,
@@ -540,7 +606,7 @@ def handle_jsonrpc(
     }
 
 
-def _read_message(stream) -> tuple[dict[str, Any] | None, bool]:
+def _read_message(stream) -> tuple[Any, bool]:
     """Read either a newline-delimited JSON-RPC message or a Content-Length framed message.
 
     Returns ``(message_or_none, used_content_length_framing)``.
@@ -549,25 +615,43 @@ def _read_message(stream) -> tuple[dict[str, Any] | None, bool]:
         line = stream.readline()
         if not line:
             return None, False
-        if isinstance(line, bytes):
-            text = line.decode("utf-8", errors="replace")
-        else:
-            text = line
+        text = line.decode("utf-8", errors="replace") if isinstance(line, bytes) else line
         stripped = text.strip()
         if not stripped:
             continue
-        if stripped.lower().startswith("content-length:"):
-            length = int(stripped.split(":", 1)[1].strip())
-            # Drain remaining headers until blank line.
+        if ":" in stripped and not stripped.startswith(("{", "[", '"')):
+            headers: dict[str, str] = {}
+            cur = stripped
             while True:
-                hdr = stream.readline()
-                if not hdr or not hdr.strip():
+                key, sep, val = cur.partition(":")
+                if sep:
+                    headers[key.strip().lower()] = val.strip()
+                nxt = stream.readline()
+                if not nxt:
                     break
+                nxt_text = nxt.decode("utf-8", errors="replace") if isinstance(nxt, bytes) else nxt
+                cur = nxt_text.strip()
+                if not cur:
+                    break
+            if "content-length" not in headers:
+                raise _FrameParseError("Missing Content-Length header", framed=True)
+            try:
+                length = int(headers["content-length"])
+            except ValueError as exc:
+                raise _FrameParseError(f"Invalid Content-Length: {exc}", framed=True) from exc
+            if length < 0:
+                raise _FrameParseError(f"Negative Content-Length: {length}", framed=True)
             body = stream.read(length)
             if isinstance(body, bytes):
                 body = body.decode("utf-8", errors="replace")
-            return json.loads(body), True
-        return json.loads(stripped), False
+            try:
+                return json.loads(body), True
+            except ValueError as exc:
+                raise _FrameParseError(str(exc), framed=True) from exc
+        try:
+            return json.loads(stripped), False
+        except ValueError as exc:
+            raise _FrameParseError(str(exc), framed=False) from exc
 
 
 def _write_message(stream, msg: dict[str, Any], *, framed: bool) -> None:
@@ -599,24 +683,41 @@ def add_arguments(parser) -> None:
 
 def main(args) -> int:
     if args.prewarm or args.blend is not None:
-        start_daemon(blender_bin=args.blender, idle_timeout=args.idle_timeout, blend_file=args.blend)
+        started = start_daemon(blender_bin=args.blender, idle_timeout=args.idle_timeout, blend_file=args.blend)
+        if not started.get("ok"):
+            print(
+                f"{started.get('status', 'error')}  {started.get('code', 'DAEMON_ERROR')} {started.get('error', '')}",
+                file=sys.stderr,
+            )
+            return EXIT_BLOCKED if started.get("status") == "blocked" else EXIT_ERROR
 
     in_stream = sys.stdin.buffer
     out_stream = sys.stdout.buffer
+    last_framed = False
     try:
         while True:
             try:
                 req, framed = _read_message(in_stream)
-            except ValueError as exc:
+            except _FrameParseError as exc:
+                use_framed = exc.framed or last_framed
                 _write_message(
                     out_stream,
                     {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": f"Parse error: {exc}"}},
-                    framed=False,
+                    framed=use_framed,
                 )
                 continue
             if req is None:
                 break
-            resp = handle_jsonrpc(req, blender_bin=args.blender, idle_timeout=args.idle_timeout)
+            last_framed = framed
+            try:
+                resp = handle_jsonrpc(req, blender_bin=args.blender, idle_timeout=args.idle_timeout)
+            except Exception as exc:  # noqa: BLE001
+                req_id = req.get("id") if isinstance(req, dict) else None
+                resp = {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {"code": -32603, "message": f"Internal error: {type(exc).__name__}: {exc}"},
+                }
             if resp is not None:
                 _write_message(out_stream, resp, framed=framed)
     finally:

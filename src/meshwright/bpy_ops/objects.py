@@ -166,31 +166,53 @@ def create_object(
         if "align_x" in kw:
             txt.data.align_x = str(kw["align_x"]).upper()
     elif k == "curve_bezier":
-        bpy.ops.curve.primitive_bezier_curve_add(location=loc, rotation=rot_rad)
-        cur = bpy.context.active_object
         if "points" in kw:
             pts = kw["points"]
-            sp = cur.data.splines[0]
-            if len(pts) > len(sp.bezier_points):
-                sp.bezier_points.add(len(pts) - len(sp.bezier_points))
+            if not isinstance(pts, (list, tuple)) or len(pts) < 2:
+                raise CheckError("INVALID_CURVE_POINTS", "points must contain at least 2 coordinates", "blocked")
+            cd = bpy.data.curves.new(name or "BezierCurve", type="CURVE")
+            cd.dimensions = "3D"
+            sp = cd.splines.new("BEZIER")
+            if len(pts) > 1:
+                sp.bezier_points.add(len(pts) - 1)
             for idx, pt in enumerate(pts):
                 bp = sp.bezier_points[idx]
                 bp.co = _vec3(pt, f"points[{idx}]")
                 bp.handle_left_type = "AUTO"
                 bp.handle_right_type = "AUTO"
+            cur = bpy.data.objects.new(name or "BezierCurve", cd)
+            cur.location = loc
+            cur.rotation_euler = rot_rad
+            bpy.context.scene.collection.objects.link(cur)
+            bpy.context.view_layer.objects.active = cur
+        else:
+            bpy.ops.curve.primitive_bezier_curve_add(location=loc, rotation=rot_rad)
+            cur = bpy.context.active_object
         if "bevel_depth" in kw:
             cur.data.bevel_depth = float(kw["bevel_depth"])
     elif k == "curve_path":
-        bpy.ops.curve.primitive_nurbs_path_add(location=loc, rotation=rot_rad)
-        cur = bpy.context.active_object
         if "points" in kw:
             pts = kw["points"]
-            sp = cur.data.splines[0]
-            if len(pts) > len(sp.points):
-                sp.points.add(len(pts) - len(sp.points))
+            if not isinstance(pts, (list, tuple)) or len(pts) < 2:
+                raise CheckError("INVALID_CURVE_POINTS", "points must contain at least 2 coordinates", "blocked")
+            cd = bpy.data.curves.new(name or "NurbsPath", type="CURVE")
+            cd.dimensions = "3D"
+            sp = cd.splines.new("NURBS")
+            if len(pts) > 1:
+                sp.points.add(len(pts) - 1)
             for idx, pt in enumerate(pts):
                 x, y, z = _vec3(pt, f"points[{idx}]")
                 sp.points[idx].co = (x, y, z, 1.0)
+            sp.use_endpoint_u = True
+            sp.order_u = min(4, len(pts))
+            cur = bpy.data.objects.new(name or "NurbsPath", cd)
+            cur.location = loc
+            cur.rotation_euler = rot_rad
+            bpy.context.scene.collection.objects.link(cur)
+            bpy.context.view_layer.objects.active = cur
+        else:
+            bpy.ops.curve.primitive_nurbs_path_add(location=loc, rotation=rot_rad)
+            cur = bpy.context.active_object
         if "bevel_depth" in kw:
             cur.data.bevel_depth = float(kw["bevel_depth"])
     else:
@@ -285,8 +307,10 @@ def aim_object(
     up_axis: str = "Y",
 ) -> dict[str, Any]:
     """Point an object (camera, light or mesh) directly at a world coordinate or another object."""
+    import bpy
     from mathutils import Vector
 
+    bpy.context.view_layer.update()
     obj = _require_object(name)
     if isinstance(target, str):
         tgt_obj = _require_object(target)
@@ -302,6 +326,7 @@ def aim_object(
         obj.rotation_quaternion = quat
     else:
         obj.rotation_euler = quat.to_euler(obj.rotation_mode)
+    bpy.context.view_layer.update()
     return {
         "name": obj.name,
         "target": [round(float(v), 5) for v in tgt_pos],
@@ -311,25 +336,33 @@ def aim_object(
 
 def parent_object(child: str, parent: str, *, keep_transform: bool = True) -> dict[str, Any]:
     """Set an object's parent."""
+    import bpy
+
     c = _require_object(child)
     p = _require_object(parent)
     if c == p:
         raise CheckError("SELF_PARENT", f"Cannot parent {child} to itself", "blocked")
+    bpy.context.view_layer.update()
     world_mat = c.matrix_world.copy()
     c.parent = p
     if keep_transform:
         c.matrix_parent_inverse = p.matrix_world.inverted()
         c.matrix_world = world_mat
+    bpy.context.view_layer.update()
     return {"child": c.name, "parent": p.name}
 
 
 def unparent_object(child: str, *, keep_transform: bool = True) -> dict[str, Any]:
     """Clear an object's parent."""
+    import bpy
+
     c = _require_object(child)
+    bpy.context.view_layer.update()
     world_mat = c.matrix_world.copy()
     c.parent = None
     if keep_transform:
         c.matrix_world = world_mat
+    bpy.context.view_layer.update()
     return {"child": c.name, "parent": None}
 
 

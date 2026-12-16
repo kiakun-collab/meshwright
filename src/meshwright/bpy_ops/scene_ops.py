@@ -43,6 +43,8 @@ def scene_info(*, detailed: bool = False) -> dict[str, Any]:
     from mathutils import Vector
 
     sc = bpy.context.scene
+    if detailed:
+        bpy.context.view_layer.update()
     objects = []
     cameras = []
     lights = []
@@ -421,6 +423,6 @@ def session_checkpoints() -> dict[str, Any]:
     rows = [
         {"name": k, "objects": v["objects"], "bytes": v["bytes"], "timestamp": v["timestamp"]}
         for k, v in _CHECKPOINTS.items()
-        if Path(v["path"]).is_file()
+        if not k.startswith("__mw_internal_") and Path(v["path"]).is_file()
     ]
     return {"count": len(rows), "checkpoints": rows}

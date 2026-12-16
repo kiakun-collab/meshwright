@@ -112,10 +112,27 @@ def start_daemon(
     if not ok:
         return {"ok": False, "status": "blocked", "code": err_code, "error": err_detail}
 
+    if blend_file is not None:
+        resolved_blend = Path(blend_file).expanduser().resolve()
+        if not resolved_blend.is_file():
+            return {
+                "ok": False,
+                "status": "blocked",
+                "code": "BLEND_NOT_FOUND",
+                "error": f"Blend file not found: {resolved_blend}",
+            }
+
     existing = daemon_status(sp)
     if existing.get("running"):
         if blend_file is not None:
-            exec_via_daemon([], blend_file=blend_file, state_path=sp, auto_start=False)
+            load_code, load_env = exec_via_daemon([], blend_file=blend_file, state_path=sp, auto_start=False)
+            if load_code != EXIT_OK:
+                return {
+                    "ok": False,
+                    "status": load_env.get("status", "error"),
+                    "code": load_env.get("code", "BLEND_LOAD_FAILED"),
+                    "error": load_env.get("error", f"Failed to load {blend_file}"),
+                }
             existing = daemon_status(sp)
         return {"ok": True, "reused": True, **existing}
 
@@ -174,7 +191,16 @@ def start_daemon(
                 info = _rpc(state, {"action": "ping"}, timeout=2.0)
                 if info.get("running"):
                     if blend_file is not None:
-                        exec_via_daemon([], blend_file=blend_file, state_path=sp, auto_start=False)
+                        load_code, load_env = exec_via_daemon(
+                            [], blend_file=blend_file, state_path=sp, auto_start=False
+                        )
+                        if load_code != EXIT_OK:
+                            return {
+                                "ok": False,
+                                "status": load_env.get("status", "error"),
+                                "code": load_env.get("code", "BLEND_LOAD_FAILED"),
+                                "error": load_env.get("error", f"Failed to load {blend_file}"),
+                            }
                         info = _rpc(state, {"action": "ping"}, timeout=2.0)
                     return {"ok": True, "reused": False, "log_path": str(log_path), "state_path": str(sp), **info}
             except (OSError, ValueError):

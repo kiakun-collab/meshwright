@@ -9,7 +9,7 @@ from typing import Any
 
 from meshwright.bpy_ops.camera import create_camera
 from meshwright.bpy_ops.lighting import configure_world, create_light
-from meshwright.bpy_ops.materials import assign_material, build_shader_graph, create_material
+from meshwright.bpy_ops.materials import _rgba, assign_material, build_shader_graph, create_material
 from meshwright.bpy_ops.objects import (
     _link_to_collection,
     _require_object,
@@ -23,10 +23,15 @@ from meshwright.bpy_ops.scene_ops import scene_marker
 from meshwright.bpy_ops.spatial import _group_bbox, _resolve_objects, _world_bbox
 from meshwright.errors import CheckError
 
+_VALID_LIGHT_PRESETS = ("three_point", "top_chiaroscuro", "rim_silhouette", "softbox_studio", "daylight_sun")
+_VALID_CAMERA_PRESETS = ("dolly_shot", "orbit_shot", "pan_sweep", "ots_pair", "follow_path")
+
 
 def _resolve_target_bounds(target: Any) -> tuple[tuple[float, float, float], float]:
+    import bpy
     from mathutils import Vector
 
+    bpy.context.view_layer.update()
     if target is None:
         objs = _resolve_objects(None, mesh_only=True)
         if not objs:
@@ -57,17 +62,24 @@ def light_rig(
     """
     import bpy
 
+    p = preset.lower()
+    if p not in _VALID_LIGHT_PRESETS:
+        raise CheckError(
+            "INVALID_LIGHT_PRESET",
+            f"Unknown light.rig preset '{preset}' (use {', '.join(_VALID_LIGHT_PRESETS)})",
+            "blocked",
+        )
+
+    (cx, cy, cz), radius = _resolve_target_bounds(target)
+
     if clear_existing:
         for obj in [o for o in list(bpy.context.scene.objects) if o.type == "LIGHT"]:
             bpy.data.objects.remove(obj, do_unlink=True)
 
-    cx, cy, cz = _resolve_target_bounds(target)[0]
-    radius = _resolve_target_bounds(target)[1]
     center = [cx, cy, cz]
     dist = max(2.0, radius * 2.6)
     # Inverse-square power scaling so small props and 6m rooms both expose cleanly.
     power_scale = float(intensity) * (dist / 3.0) ** 2
-    p = preset.lower()
     created: list[dict[str, Any]] = []
 
     if p == "three_point":
@@ -117,8 +129,8 @@ def light_rig(
                 location=[cx, cy, cz + dist * 0.95],
                 aim=center,
                 energy=320.0 * power_scale,
-                kelvin=kelvin or 4800.0,
-                color=None if kelvin else [0.68, 0.94, 1.0],
+                kelvin=kelvin,
+                color=None if kelvin is not None else [0.68, 0.94, 1.0],
                 size=radius * 1.2,
                 size_y=radius * 0.45,
                 collection=collection,
@@ -244,6 +256,12 @@ def camera_rig(
 
     kw = dict(params or {})
     p = preset.lower()
+    if p not in _VALID_CAMERA_PRESETS:
+        raise CheckError(
+            "INVALID_CAMERA_PRESET",
+            f"Unknown camera.rig preset '{preset}' (use {', '.join(_VALID_CAMERA_PRESETS)})",
+            "blocked",
+        )
     f0, f1 = int(frame_start), int(frame_end)
     if f1 <= f0:
         raise CheckError("INVALID_FRAME_RANGE", f"frame_end ({f1}) must be > frame_start ({f0})", "blocked")
@@ -285,10 +303,10 @@ def camera_rig(
     center = Vector(center_t)
     dist = float(distance) if distance is not None else max(2.2, radius * 3.0)
     el = math.radians(float(elevation_deg))
-    aim_empty = create_object("empty", name=f"{name}_Target", location=list(center))["name"]
     interp = str(kw.get("interpolation", "BEZIER")).upper()
 
     if p == "dolly_shot":
+        aim_empty = create_object("empty", name=f"{name}_Target", location=list(center))["name"]
         dir_v = Vector(_vec3(kw.get("direction", (0.0, -1.0, math.tan(el))), "direction")).normalized()
         d_start = float(kw.get("start_distance", dist * 1.25))
         d_end = float(kw.get("end_distance", dist * 0.75))
@@ -316,6 +334,7 @@ def camera_rig(
         }
 
     if p == "orbit_shot":
+        aim_empty = create_object("empty", name=f"{name}_Target", location=list(center))["name"]
         angle_deg = float(kw.get("angle_deg", 360.0))
         start_az = math.radians(float(kw.get("start_azimuth_deg", -90.0)))
         cam_pos = center + Vector(
@@ -323,6 +342,12 @@ def camera_rig(
         )
         cam = create_camera(name, location=list(cam_pos), aim=list(center), lens=lens, activate=activate)
         parent_object(cam["name"], aim_empty, keep_transform=True)
+        add_constraint(
+            cam["name"],
+            "TRACK_TO",
+            target=aim_empty,
+            props={"track_axis": "TRACK_NEGATIVE_Z", "up_axis": "UP_Y"},
+        )
         set_keyframes(
             aim_empty,
             "rotation_deg",
@@ -354,6 +379,7 @@ def camera_rig(
         return {"preset": p, "camera": cam["name"], "frames": [f0, f1], "sweep_deg": sweep_deg}
 
     if p == "follow_path":
+        aim_empty = create_object("empty", name=f"{name}_Target", location=list(center))["name"]
         path_name = kw.get("path_object")
         if path_name:
             _require_object(str(path_name))
@@ -391,6 +417,16 @@ def camera_rig(
         fp.keyframe_insert(data_path="offset_factor", frame=f0)
         fp.offset_factor = 1.0
         fp.keyframe_insert(data_path="offset_factor", frame=f1)
+        # Apply requested interpolation to the constraint F-curve (Blender 5.x slotted action).
+        act = cam_obj.animation_data.action if cam_obj.animation_data else None
+        if act is not None:
+            for layer in getattr(act, "layers", ()):
+                for strip in getattr(layer, "strips", ()):
+                    for bag in getattr(strip, "channelbags", ()):
+                        for fc in bag.fcurves:
+                            if "offset_factor" in fc.data_path:
+                                for kp in fc.keyframe_points:
+                                    kp.interpolation = interp
         bpy.context.view_layer.update()
         return {
             "preset": p,
@@ -457,9 +493,19 @@ def material_preset(
         import bpy
 
         ramp = bpy.data.materials[mat_name].node_tree.nodes["ramp"].color_ramp
-        ramp.elements[0].position, ramp.elements[0].color = 0.28, (0.045, 0.058, 0.062, 1.0)
-        ramp.elements[1].position, ramp.elements[1].color = 0.74, (0.12, 0.145, 0.15, 1.0)
+        if color is not None:
+            r, g, b, _a = _rgba(color, "color")
+            ramp.elements[0].position, ramp.elements[0].color = 0.28, (r * 0.55, g * 0.55, b * 0.55, 1.0)
+            ramp.elements[1].position, ramp.elements[1].color = (
+                0.74,
+                (min(1.0, r * 1.25), min(1.0, g * 1.25), min(1.0, b * 1.25), 1.0),
+            )
+        else:
+            ramp.elements[0].position, ramp.elements[0].color = 0.28, (0.045, 0.058, 0.062, 1.0)
+            ramp.elements[1].position, ramp.elements[1].color = 0.74, (0.12, 0.145, 0.15, 1.0)
     elif p == "brushed_metal":
+        bm_max = float(roughness) if roughness is not None else 0.34
+        bm_min = min(0.16, bm_max * 0.5)
         res = build_shader_graph(
             mat_name,
             nodes=[
@@ -475,7 +521,7 @@ def material_preset(
                 {
                     "id": "mr",
                     "type": "ShaderNodeMapRange",
-                    "inputs": {"To Min": 0.16, "To Max": roughness if roughness is not None else 0.34},
+                    "inputs": {"To Min": bm_min, "To Max": bm_max},
                 },
                 {"id": "bump", "type": "ShaderNodeBump", "inputs": {"Strength": 0.06, "Distance": 0.004}},
             ],
@@ -517,7 +563,7 @@ def material_preset(
         res = create_material(
             mat_name,
             base_color=color or "#E0FFFB",
-            roughness=0.2,
+            roughness=roughness if roughness is not None else 0.2,
             emission_color=color or "#D6FFF9",
             emission_strength=emission_strength if emission_strength is not None else 8.0,
         )
@@ -568,8 +614,16 @@ def material_preset(
         import bpy
 
         ramp = bpy.data.materials[mat_name].node_tree.nodes["ramp"].color_ramp
-        ramp.elements[0].position, ramp.elements[0].color = 0.2, (0.09, 0.045, 0.02, 1.0)
-        ramp.elements[1].position, ramp.elements[1].color = 0.8, (0.28, 0.15, 0.07, 1.0)
+        if color is not None:
+            r, g, b, _a = _rgba(color, "color")
+            ramp.elements[0].position, ramp.elements[0].color = 0.2, (r * 0.45, g * 0.45, b * 0.45, 1.0)
+            ramp.elements[1].position, ramp.elements[1].color = (
+                0.8,
+                (min(1.0, r * 1.15), min(1.0, g * 1.15), min(1.0, b * 1.15), 1.0),
+            )
+        else:
+            ramp.elements[0].position, ramp.elements[0].color = 0.2, (0.09, 0.045, 0.02, 1.0)
+            ramp.elements[1].position, ramp.elements[1].color = 0.8, (0.28, 0.15, 0.07, 1.0)
     elif p == "crimson_chip":
         res = create_material(
             mat_name,
@@ -646,7 +700,7 @@ def object_scatter(
         n = max(1, int(count[0] if isinstance(count, list) else count))
         step_z = float(height_step) if height_step is not None else max(1e-4, float(src_box["size"][2]))
         base_loc = src_obj.location.copy()
-        for i in range(n):
+        for i in range(1, n + 1):
             placements.append((Vector((base_loc.x, base_loc.y, base_loc.z + i * step_z)), None))
     elif m == "circle":
         n = max(1, int(count[0] if isinstance(count, list) else count))
@@ -694,7 +748,6 @@ def object_scatter(
         depsgraph = bpy.context.evaluated_depsgraph_get()
         sc = bpy.context.scene
         n = max(1, int(count[0] if isinstance(count, list) else count))
-        half_z = float(src_box["size"][2]) * 0.5
         attempts = 0
         while len(placements) < n and attempts < n * 12:
             attempts += 1
@@ -703,7 +756,7 @@ def object_scatter(
             origin = Vector((rx, ry, surf_box["top_z"] + 1.0))
             hit, loc, _norm, _idx, hit_obj, _mat = sc.ray_cast(depsgraph, origin, Vector((0.0, 0.0, -1.0)))
             if hit and hit_obj == surf_obj:
-                placements.append((Vector((loc.x, loc.y, loc.z + half_z)), None))
+                placements.append((Vector((loc.x, loc.y, loc.z)), None))
     else:
         raise CheckError(
             "INVALID_SCATTER_MODE",
@@ -724,7 +777,12 @@ def object_scatter(
         if random_scale is not None and len(random_scale) == 2:
             sf = rng.uniform(float(random_scale[0]), float(random_scale[1]))
             obj.scale = (obj.scale[0] * sf, obj.scale[1] * sf, obj.scale[2] * sf)
+        if m == "surface":
+            bpy.context.view_layer.update()
+            placed_box = _world_bbox(obj)
+            obj.location.z += float(pos.z) - float(placed_box["bottom_z"])
         _link_to_collection(obj, collection)
         created_names.append(obj.name)
 
+    bpy.context.view_layer.update()
     return {"source": src_obj.name, "mode": m, "count": len(created_names), "created": created_names}
