@@ -22,6 +22,7 @@ from meshwright.blender.daemon import (
     stop_daemon,
 )
 from meshwright.blender.runner import run_script
+from meshwright.blender.scene_diff import compare_scene_infos
 from meshwright.errors import CheckError
 from meshwright.result import EXIT_BLOCKED, EXIT_OK
 
@@ -620,6 +621,110 @@ VERB_CATALOG: tuple[dict[str, Any], ...] = (
         "required": ["path"],
         "optional": ["pack_resources", "compress"],
     },
+    # Spatial awareness & relational placement
+    {
+        "op": "spatial.bounds",
+        "category": "spatial",
+        "summary": "World AABB, center, size and bottom/top Z for objects or collections",
+        "required": [],
+        "optional": ["objects", "mesh_only"],
+    },
+    {
+        "op": "spatial.place",
+        "category": "spatial",
+        "summary": "Relational placement: on_top_of, snap_to_floor, relative_to, align, gap, face_target",
+        "required": ["name"],
+        "optional": ["on_top_of", "snap_to_floor", "relative_to", "align", "offset", "gap", "face_target"],
+    },
+    {
+        "op": "spatial.clash",
+        "category": "spatial",
+        "summary": "Exact evaluated BVH mesh-to-mesh overlap/clash check",
+        "required": [],
+        "optional": ["group_a", "group_b", "tolerance", "ignore_parents"],
+    },
+    {
+        "op": "spatial.clearance",
+        "category": "spatial",
+        "summary": "Exact surface-to-surface minimum distance and vertical gap between two meshes",
+        "required": ["object_a", "object_b"],
+        "optional": [],
+    },
+    {
+        "op": "spatial.visibility",
+        "category": "spatial",
+        "summary": "Camera frustum coverage and ray-cast occlusion check for objects",
+        "required": [],
+        "optional": ["objects", "camera", "check_occlusion"],
+    },
+    # Fast visual inspection & contact sheets
+    {
+        "op": "look.at",
+        "category": "look",
+        "summary": "Non-destructive temp-camera still aimed at any object, collection or coordinate",
+        "required": ["target", "output_path"],
+        "optional": ["mode", "direction", "lens", "margin", "width", "height", "samples", "frame"],
+    },
+    {
+        "op": "look.sheet",
+        "category": "look",
+        "summary": "Single labeled contact-sheet PNG of scene cameras or multi-angle views around a target",
+        "required": ["output_path"],
+        "optional": [
+            "cameras",
+            "target",
+            "views",
+            "mode",
+            "tile_width",
+            "tile_height",
+            "cols",
+            "lens",
+            "margin",
+            "samples",
+            "frame",
+            "labels",
+        ],
+    },
+    {
+        "op": "look.turntable",
+        "category": "look",
+        "summary": "360-degree evenly spaced turntable contact-sheet PNG around a target",
+        "required": ["target", "output_path"],
+        "optional": [
+            "count",
+            "elevation_deg",
+            "mode",
+            "tile_width",
+            "tile_height",
+            "lens",
+            "margin",
+            "samples",
+            "frame",
+            "labels",
+        ],
+    },
+    # In-session transactional checkpoints
+    {
+        "op": "session.checkpoint",
+        "category": "session",
+        "summary": "Save an instant named in-session snapshot",
+        "required": [],
+        "optional": ["name"],
+    },
+    {
+        "op": "session.rollback",
+        "category": "session",
+        "summary": "Restore a previously saved named checkpoint",
+        "required": [],
+        "optional": ["name"],
+    },
+    {
+        "op": "session.checkpoints",
+        "category": "session",
+        "summary": "List active named checkpoints in the current session",
+        "required": [],
+        "optional": [],
+    },
 )
 
 
@@ -987,6 +1092,77 @@ def add_arguments(parser) -> None:
     dm.add_argument("--blend", type=Path, help="preload this .blend into memory on start")
     dm.add_argument("--idle-timeout", type=float, default=DEFAULT_IDLE_TIMEOUT, help="idle auto-exit seconds")
     dm.add_argument("--blender", type=Path, help="Blender executable")
+
+    # 14. place (relational spatial placement)
+    pl = sub.add_parser("place", help="relationally place an object (on_top_of, snap_floor, align, offset, face)")
+    pl.add_argument("blend", nargs="?", type=Path, help=".blend file or '-' for live session")
+    pl.add_argument("--name", required=True, help="object to move")
+    pl.add_argument("--on-top-of", help="place directly on top of this object/collection")
+    pl.add_argument(
+        "--snap-floor", type=float, nargs="?", const=0.0, help="snap bottom Z to floor height (default 0.0)"
+    )
+    pl.add_argument("--relative-to", help="align/offset relative to this object/collection")
+    pl.add_argument("--align", help="comma-separated align tokens (center, left, right, front, back, left_of, ...)")
+    pl.add_argument("--offset", type=float, nargs=3, metavar=("DX", "DY", "DZ"))
+    pl.add_argument("--gap", type=float, default=0.0, help="clearance gap in metres")
+    pl.add_argument("--face", help="face this object name or 'x,y,z' coordinate")
+    pl.add_argument("--out", type=Path, help="save modified .blend (optional with --session / '-')")
+    _add_runner_flags(pl)
+
+    # 15. check (spatial bounds, clash, clearance, camera visibility)
+    chk = sub.add_parser("check", help="spatial inspection: bounds, BVH clash, clearance, camera visibility")
+    chk.add_argument("blend", nargs="?", type=Path, help=".blend file or '-' for live session")
+    chk.add_argument("op", choices=("bounds", "clash", "clearance", "visibility"))
+    chk.add_argument("--objects", nargs="+", help="objects or collections to inspect (group A for clash)")
+    chk.add_argument("--against", nargs="+", help="group B objects/collections for clash")
+    chk.add_argument("--a", dest="obj_a", help="first object for clearance")
+    chk.add_argument("--b", dest="obj_b", help="second object for clearance")
+    chk.add_argument("--camera", help="camera name for visibility check (default: active camera)")
+    chk.add_argument("--no-occlusion", action="store_true", help="skip ray-cast occlusion test in visibility")
+    chk.add_argument("--tolerance", type=float, default=1e-4, help="AABB tolerance for clash")
+    _add_runner_flags(chk)
+
+    # 16. look (fast non-destructive visual inspection & contact sheets)
+    lk = sub.add_parser("look", help="fast inspection stills, multi-camera/multi-angle contact sheets and turntables")
+    lk.add_argument("blend", nargs="?", type=Path, help=".blend file or '-' for live session")
+    lk.add_argument("--out", type=Path, required=True, help="output PNG path")
+    lk.add_argument("--target", nargs="+", help="target object(s), collection(s), or 'x,y,z'")
+    lk.add_argument("--cameras", nargs="+", help="cameras for contact sheet")
+    lk.add_argument("--sheet", action="store_true", help="render a labeled multi-view contact sheet")
+    lk.add_argument("--views", nargs="+", help="preset views for --sheet --target (front, side, top, iso, back, left)")
+    lk.add_argument(
+        "--turntable", type=int, help="render an N-angle 360-degree turntable contact sheet around --target"
+    )
+    lk.add_argument("--elevation", type=float, default=22.0, help="turntable camera elevation in degrees")
+    lk.add_argument("--mode", default="material", choices=("material", "clay", "wireframe", "eevee", "plate"))
+    lk.add_argument("--direction", type=float, nargs=3, metavar=("DX", "DY", "DZ"))
+    lk.add_argument("--lens", type=float, default=50.0)
+    lk.add_argument("--margin", type=float, default=1.25)
+    lk.add_argument("--width", type=int, help="image or tile width")
+    lk.add_argument("--height", type=int, help="image or tile height")
+    lk.add_argument("--cols", type=int, help="contact sheet columns")
+    lk.add_argument("--samples", type=int, default=16)
+    lk.add_argument("--frame", type=int)
+    lk.add_argument("--no-labels", action="store_true")
+    _add_runner_flags(lk)
+
+    # 17. checkpoint & rollback
+    cp = sub.add_parser("checkpoint", help="save (or list) named instant in-session snapshots in the warm daemon")
+    cp.add_argument("name", nargs="?", default="default", help="checkpoint name (default: 'default')")
+    cp.add_argument("--list", action="store_true", help="list active checkpoints instead of saving")
+    _add_runner_flags(cp)
+
+    rb = sub.add_parser("rollback", help="restore a named checkpoint in the warm daemon")
+    rb.add_argument("name", nargs="?", default="default", help="checkpoint name to restore")
+    _add_runner_flags(rb)
+
+    # 18. diff (channel-by-channel structural comparison of two .blend files)
+    df = sub.add_parser("diff", help="compare two .blend files structurally (objects, cameras, lights, materials, ...)")
+    df.add_argument("before", type=Path)
+    df.add_argument("after", type=Path)
+    df.add_argument("--detailed", action="store_true", help="include world bounding boxes in comparison")
+    df.add_argument("--out", type=Path, help="write full diff JSON to this path")
+    _add_runner_flags(df)
 
 
 def _cmd_verbs(args) -> int:
@@ -1589,6 +1765,230 @@ def _cmd_daemon(args) -> int:
     return EXIT_OK if res.get("ok") else EXIT_BLOCKED
 
 
+def _cmd_place(args) -> int:
+    in_session = args.session or args.blend is None or str(args.blend) == "-"
+    if args.out is None and not in_session:
+        raise CheckError("MISSING_OUT", "--out is required unless using --session or '-'", "blocked")
+    step: dict[str, Any] = {"op": "spatial.place", "name": args.name, "gap": args.gap}
+    if args.on_top_of is not None:
+        step["on_top_of"] = args.on_top_of
+    if args.snap_floor is not None:
+        step["snap_to_floor"] = args.snap_floor
+    if args.relative_to is not None:
+        step["relative_to"] = args.relative_to
+    if args.align is not None:
+        step["align"] = args.align
+    if args.offset is not None:
+        step["offset"] = args.offset
+    if args.face is not None:
+        step["face_target"] = _parse_target(args.face)
+
+    code, env = _execute_ops(
+        [step],
+        blend_file=args.blend,
+        session=in_session,
+        save_out=args.out,
+        blender_bin=args.blender,
+        timeout=args.timeout,
+        use_gpu=args.gpu,
+        out_dir=args.out_dir,
+        no_daemon=args.no_daemon,
+    )
+    print(json.dumps(env, ensure_ascii=False, separators=(",", ":")))
+    return code
+
+
+def _cmd_check(args) -> int:
+    in_session = args.session or args.blend is None or str(args.blend) == "-"
+    op = args.op
+    if op == "bounds":
+        step: dict[str, Any] = {"op": "spatial.bounds"}
+        if args.objects:
+            step["objects"] = args.objects
+    elif op == "clash":
+        step = {"op": "spatial.clash", "tolerance": args.tolerance}
+        if args.objects:
+            step["group_a"] = args.objects
+        if args.against:
+            step["group_b"] = args.against
+    elif op == "clearance":
+        if not args.obj_a or not args.obj_b:
+            raise CheckError("MISSING_ARGS", "--a and --b are required for clearance", "blocked")
+        step = {"op": "spatial.clearance", "object_a": args.obj_a, "object_b": args.obj_b}
+    else:  # visibility
+        step = {"op": "spatial.visibility", "check_occlusion": not args.no_occlusion}
+        if args.objects:
+            step["objects"] = args.objects
+        if args.camera:
+            step["camera"] = args.camera
+
+    code, env = _execute_ops(
+        [step],
+        blend_file=args.blend,
+        session=in_session,
+        blender_bin=args.blender,
+        timeout=args.timeout,
+        use_gpu=args.gpu,
+        out_dir=args.out_dir,
+        no_daemon=args.no_daemon,
+    )
+    if code == EXIT_OK and env.get("steps"):
+        print(json.dumps(env["steps"][0]["result"], ensure_ascii=False, separators=(",", ":")))
+    else:
+        print(json.dumps(env, ensure_ascii=False, separators=(",", ":")))
+    return code
+
+
+def _cmd_look(args) -> int:
+    in_session = args.session or args.blend is None or str(args.blend) == "-"
+    target: Any = None
+    if args.target:
+        target = _parse_target(args.target[0]) if len(args.target) == 1 else list(args.target)
+
+    if args.turntable:
+        if target is None:
+            raise CheckError("MISSING_TARGET", "--target is required for --turntable", "blocked")
+        step: dict[str, Any] = {
+            "op": "look.turntable",
+            "target": target,
+            "output_path": str(args.out),
+            "count": args.turntable,
+            "elevation_deg": args.elevation,
+            "mode": args.mode,
+            "lens": args.lens,
+            "margin": args.margin,
+            "samples": args.samples,
+            "labels": not args.no_labels,
+        }
+        if args.width:
+            step["tile_width"] = args.width
+        if args.height:
+            step["tile_height"] = args.height
+        if args.frame is not None:
+            step["frame"] = args.frame
+    elif args.sheet or args.cameras or (target is None):
+        step = {
+            "op": "look.sheet",
+            "output_path": str(args.out),
+            "mode": args.mode,
+            "lens": args.lens,
+            "margin": args.margin,
+            "samples": args.samples,
+            "labels": not args.no_labels,
+        }
+        if args.cameras:
+            step["cameras"] = args.cameras
+        if target is not None:
+            step["target"] = target
+        if args.views:
+            step["views"] = args.views
+        if args.width:
+            step["tile_width"] = args.width
+        if args.height:
+            step["tile_height"] = args.height
+        if args.cols:
+            step["cols"] = args.cols
+        if args.frame is not None:
+            step["frame"] = args.frame
+    else:
+        step = {
+            "op": "look.at",
+            "target": target,
+            "output_path": str(args.out),
+            "mode": args.mode,
+            "lens": args.lens,
+            "margin": args.margin,
+            "samples": args.samples,
+        }
+        if args.direction:
+            step["direction"] = args.direction
+        if args.width:
+            step["width"] = args.width
+        if args.height:
+            step["height"] = args.height
+        if args.frame is not None:
+            step["frame"] = args.frame
+
+    code, env = _execute_ops(
+        [step],
+        blend_file=args.blend,
+        session=in_session,
+        blender_bin=args.blender,
+        timeout=args.timeout,
+        use_gpu=args.gpu or args.mode in ("plate", "eevee"),
+        out_dir=args.out_dir,
+        no_daemon=args.no_daemon,
+    )
+    print(json.dumps(env, ensure_ascii=False, separators=(",", ":")))
+    return code
+
+
+def _cmd_checkpoint(args) -> int:
+    op = {"op": "session.checkpoints"} if args.list else {"op": "session.checkpoint", "name": args.name}
+    code, env = _execute_ops(
+        [op],
+        session=True,
+        blender_bin=args.blender,
+        timeout=args.timeout,
+        no_daemon=args.no_daemon,
+    )
+    print(json.dumps(env, ensure_ascii=False, separators=(",", ":")))
+    return code
+
+
+def _cmd_rollback(args) -> int:
+    code, env = _execute_ops(
+        [{"op": "session.rollback", "name": args.name}],
+        session=True,
+        blender_bin=args.blender,
+        timeout=args.timeout,
+        no_daemon=args.no_daemon,
+    )
+    print(json.dumps(env, ensure_ascii=False, separators=(",", ":")))
+    return code
+
+
+def _cmd_diff(args) -> int:
+    code_a, env_a = _execute_ops(
+        [{"op": "scene.info", "detailed": bool(args.detailed)}],
+        blend_file=args.before,
+        blender_bin=args.blender,
+        timeout=args.timeout,
+        out_dir=args.out_dir,
+        no_daemon=args.no_daemon,
+    )
+    if code_a != EXIT_OK:
+        return code_a
+    code_b, env_b = _execute_ops(
+        [{"op": "scene.info", "detailed": bool(args.detailed)}],
+        blend_file=args.after,
+        blender_bin=args.blender,
+        timeout=args.timeout,
+        out_dir=args.out_dir,
+        no_daemon=args.no_daemon,
+    )
+    if code_b != EXIT_OK:
+        return code_b
+    report = compare_scene_infos(env_a["steps"][0]["result"], env_b["steps"][0]["result"])
+    if args.out:
+        args.out.parent.mkdir(parents=True, exist_ok=True)
+        args.out.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        print(
+            json.dumps(
+                {
+                    "out": str(args.out),
+                    "same": report["same"],
+                    "changed_channels": report["changed_channels"],
+                    "counts": {k: v for k, v in report["counts"].items() if v},
+                },
+                ensure_ascii=False,
+            )
+        )
+    else:
+        print(json.dumps(report, ensure_ascii=False, separators=(",", ":")))
+    return EXIT_OK
+
+
 def main(args) -> int:
     dispatch = {
         "verbs": _cmd_verbs,
@@ -1604,6 +2004,12 @@ def main(args) -> int:
         "convert": _cmd_convert,
         "save": _cmd_save,
         "daemon": _cmd_daemon,
+        "place": _cmd_place,
+        "check": _cmd_check,
+        "look": _cmd_look,
+        "checkpoint": _cmd_checkpoint,
+        "rollback": _cmd_rollback,
+        "diff": _cmd_diff,
     }
     try:
         return dispatch[args.action](args)

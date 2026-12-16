@@ -553,3 +553,285 @@ def test_warm_daemon_session_cache_and_shape_keys(tmp_path, monkeypatch, capsys)
         assert json.loads(capsys.readouterr().out)["stopped"] is True
     finally:
         stop_daemon(state_file)
+
+
+def test_scene_diff_unit():
+    from meshwright.blender.scene_diff import compare_scene_infos
+
+    base = {
+        "active_camera": "CamA",
+        "world": "World",
+        "compositor": None,
+        "render": {"engine": "BLENDER_EEVEE", "exposure": 0.0},
+        "timeline": {"frame_start": 1, "frame_end": 100, "fps": 24.0},
+        "materials": ["MatA"],
+        "collections": [{"name": "Col", "objects": 1}],
+        "markers": [],
+        "cameras": [{"name": "CamA", "lens": 50.0}],
+        "lights": [{"name": "Sun", "energy": 3.0}],
+        "objects": [{"name": "Cube", "location": [0.0, 0.0, 1.0]}],
+    }
+    # Tiny float noise is ignored.
+    almost = json.loads(json.dumps(base))
+    almost["objects"][0]["location"][2] = 1.00001
+    assert compare_scene_infos(base, almost)["same"] is True
+
+    # Real edits are reported channel-by-channel.
+    changed = json.loads(json.dumps(base))
+    changed["objects"][0]["location"] = [1.5, 0.0, 1.0]
+    changed["objects"].append({"name": "Sphere", "location": [0.0, 0.0, 0.0]})
+    changed["cameras"][0]["lens"] = 35.0
+    changed["materials"].append("MatB")
+    rep = compare_scene_infos(base, changed)
+    assert rep["same"] is False
+    assert set(rep["changed_channels"]) == {"objects", "cameras", "materials"}
+    assert rep["diff"]["objects"]["added"] == ["Sphere"]
+    assert rep["diff"]["objects"]["modified"][0]["name"] == "Cube"
+    assert rep["diff"]["cameras"]["modified"][0]["changes"]["lens"] == {"before": 50.0, "after": 35.0}
+
+
+@pytest.mark.blender
+@requires_blender
+def test_spatial_place_clash_clearance_visibility_and_look_sheets(tmp_path, capsys):
+    """Verify relational placement, BVH clash/clearance, occlusion visibility and non-destructive look sheets."""
+    s_blend = tmp_path / "spatial.blend"
+    look_single = tmp_path / "look_at.png"
+    look_4view = tmp_path / "look_4view.png"
+    look_cams = tmp_path / "look_cams.png"
+    look_turn = tmp_path / "look_turn.png"
+
+    ops = [
+        {"op": "scene.new"},
+        {"op": "object.create", "kind": "cube", "name": "Table", "location": [0, 0, 0.5], "scale": [1.5, 1.0, 0.5]},
+        {"op": "object.create", "kind": "cube", "name": "Cup", "location": [5, 5, 5], "scale": [0.2, 0.2, 0.2]},
+        {"op": "object.create", "kind": "cube", "name": "SideBox", "location": [5, 5, 5], "scale": [0.3, 0.3, 0.3]},
+        {"op": "object.create", "kind": "cube", "name": "Wall", "location": [0, -2.5, 1.0], "scale": [2.0, 0.1, 2.0]},
+        {
+            "op": "object.create",
+            "kind": "cube",
+            "name": "HiddenTarget",
+            "location": [0, 0, 1.2],
+            "scale": [0.2, 0.2, 0.2],
+        },
+        {
+            "op": "object.create",
+            "kind": "cube",
+            "name": "BehindCam",
+            "location": [0, -10.0, 1.0],
+            "scale": [0.2, 0.2, 0.2],
+        },
+        {"op": "camera.create", "name": "FrontCam", "location": [0, -5.0, 1.2], "aim": [0, 0, 1.0], "lens": 50.0},
+        {
+            "op": "camera.create",
+            "name": "TopCam",
+            "location": [0, 0, 6.0],
+            "aim": [0, 0, 0.5],
+            "lens": 35.0,
+            "activate": False,
+        },
+        # Place Cup flush on top of Table (top_z = 1.0 -> Cup bottom_z must become 1.0)
+        {"op": "spatial.place", "name": "Cup", "on_top_of": "Table", "align": "center", "gap": 0.02},
+        # Place SideBox on floor (z=0), 0.25m to the right of Table
+        {
+            "op": "spatial.place",
+            "name": "SideBox",
+            "relative_to": "Table",
+            "align": "right_of,center_y",
+            "snap_to_floor": True,
+            "gap": 0.25,
+        },
+        {"op": "io.save_blend", "path": str(s_blend)},
+    ]
+    spec = tmp_path / "spatial.json"
+    spec.write_text(json.dumps({"ops": ops}), encoding="utf-8")
+    assert mw_main(["scene", "apply", "--spec", str(spec)]) == EXIT_OK
+    res_env = json.loads(capsys.readouterr().out)
+    cup_bounds = res_env["steps"][9]["result"]["bounds"]
+    side_bounds = res_env["steps"][10]["result"]["bounds"]
+    assert abs(cup_bounds["bottom_z"] - 1.02) < 1e-3
+    assert abs(side_bounds["bottom_z"] - 0.0) < 1e-3
+
+    # Clearance between Cup and Table should be ~0.02m and non-intersecting
+    assert mw_main(["scene", "check", str(s_blend), "clearance", "--a", "Cup", "--b", "Table"]) == EXIT_OK
+    clr = json.loads(capsys.readouterr().out)
+    assert clr["intersecting"] is False
+    assert abs(clr["vertical_gap_a_above_b"] - 0.02) < 1e-3
+    assert abs(clr["min_distance"] - 0.02) < 1e-2
+
+    # Clash check: Cup vs Table -> PASS; push Cup into Table -> FAIL
+    assert mw_main(["scene", "check", str(s_blend), "clash", "--objects", "Cup", "--against", "Table"]) == EXIT_OK
+    assert json.loads(capsys.readouterr().out)["verdict"] == "PASS"
+
+    assert (
+        mw_main(
+            ["scene", "object", "-", "transform", "--name", "Cup", "--location", "0", "0", "-0.2", "--mode", "delta"]
+        )
+        == EXIT_OK
+    )
+    capsys.readouterr()
+    assert mw_main(["scene", "check", "-", "clash", "--objects", "Cup", "--against", "Table"]) == EXIT_OK
+    clash = json.loads(capsys.readouterr().out)
+    assert clash["verdict"] == "FAIL" and clash["clash_count"] == 1
+
+    # Visibility check from FrontCam: Wall visible, HiddenTarget occluded by Wall, BehindCam out of frame
+    assert (
+        mw_main(
+            [
+                "scene",
+                "check",
+                str(s_blend),
+                "visibility",
+                "--objects",
+                "Wall",
+                "HiddenTarget",
+                "BehindCam",
+                "--camera",
+                "FrontCam",
+            ]
+        )
+        == EXIT_OK
+    )
+    vis_by_name = {o["name"]: o for o in json.loads(capsys.readouterr().out)["objects"]}
+    assert vis_by_name["Wall"]["visible"] is True
+    assert vis_by_name["HiddenTarget"]["occluded"] is True and "Wall" in vis_by_name["HiddenTarget"]["blockers"]
+    assert vis_by_name["BehindCam"]["in_frame"] is False
+
+    # Look verbs: look.at, look.sheet (4-view target + multi-camera), look.turntable (4-angle)
+    assert (
+        mw_main(
+            [
+                "scene",
+                "look",
+                str(s_blend),
+                "--target",
+                "Table",
+                "--out",
+                str(look_single),
+                "--mode",
+                "clay",
+                "--width",
+                "240",
+                "--height",
+                "135",
+            ]
+        )
+        == EXIT_OK
+    )
+    capsys.readouterr()
+    assert (
+        mw_main(
+            [
+                "scene",
+                "look",
+                str(s_blend),
+                "--target",
+                "Table",
+                "--sheet",
+                "--out",
+                str(look_4view),
+                "--mode",
+                "material",
+                "--width",
+                "200",
+                "--height",
+                "120",
+            ]
+        )
+        == EXIT_OK
+    )
+    capsys.readouterr()
+    assert (
+        mw_main(
+            [
+                "scene",
+                "look",
+                str(s_blend),
+                "--cameras",
+                "FrontCam",
+                "TopCam",
+                "--out",
+                str(look_cams),
+                "--mode",
+                "wireframe",
+                "--width",
+                "200",
+                "--height",
+                "120",
+            ]
+        )
+        == EXIT_OK
+    )
+    capsys.readouterr()
+    assert (
+        mw_main(
+            [
+                "scene",
+                "look",
+                str(s_blend),
+                "--target",
+                "Table",
+                "--turntable",
+                "4",
+                "--out",
+                str(look_turn),
+                "--width",
+                "180",
+                "--height",
+                "100",
+            ]
+        )
+        == EXIT_OK
+    )
+    capsys.readouterr()
+
+    for img in (look_single, look_4view, look_cams, look_turn):
+        assert img.is_file() and img.stat().st_size > 0, f"Missing look image: {img}"
+
+    # Verify look verbs left ZERO temporary cameras behind.
+    assert mw_main(["scene", "info", "-"]) == EXIT_OK
+    assert json.loads(capsys.readouterr().out)["counts"]["cameras"] == 2
+
+
+@pytest.mark.blender
+@requires_blender
+def test_checkpoint_rollback_and_blend_diff(tmp_path, capsys):
+    """Verify instant named session checkpoints, rollback, and structural ``mw scene diff``."""
+    before_b = tmp_path / "before.blend"
+    after_b = tmp_path / "after.blend"
+    diff_json = tmp_path / "diff.json"
+
+    assert mw_main(["scene", "daemon", "start", "--idle-timeout", "60"]) == EXIT_OK
+    capsys.readouterr()
+    assert mw_main(["scene", "object", "-", "create", "--kind", "cube", "--name", "Anchor"]) == EXIT_OK
+    capsys.readouterr()
+    assert mw_main(["scene", "camera", "-", "--create", "--name", "MainCam", "--lens", "50"]) == EXIT_OK
+    capsys.readouterr()
+    assert mw_main(["scene", "save", str(before_b)]) == EXIT_OK
+    capsys.readouterr()
+
+    # Save checkpoint, make destructive changes, diff against before.blend, then roll back!
+    assert mw_main(["scene", "checkpoint", "v1"]) == EXIT_OK
+    capsys.readouterr()
+    assert mw_main(["scene", "object", "-", "create", "--kind", "sphere", "--name", "TempSphere"]) == EXIT_OK
+    capsys.readouterr()
+    assert mw_main(["scene", "camera", "-", "--name", "MainCam", "--lens", "35"]) == EXIT_OK
+    capsys.readouterr()
+    assert mw_main(["scene", "save", str(after_b)]) == EXIT_OK
+    capsys.readouterr()
+
+    assert mw_main(["scene", "diff", str(before_b), str(after_b), "--out", str(diff_json)]) == EXIT_OK
+    diff_summary = json.loads(capsys.readouterr().out)
+    assert diff_summary["same"] is False
+    assert "objects" in diff_summary["changed_channels"] and "cameras" in diff_summary["changed_channels"]
+    full_diff = json.loads(diff_json.read_text(encoding="utf-8"))
+    assert full_diff["diff"]["objects"]["added"] == ["TempSphere"]
+
+    # Roll back to checkpoint 'v1': TempSphere must vanish and MainCam lens must return to 50mm.
+    assert mw_main(["scene", "rollback", "v1"]) == EXIT_OK
+    capsys.readouterr()
+    assert mw_main(["scene", "info", "-"]) == EXIT_OK
+    restored = json.loads(capsys.readouterr().out)
+    obj_names = {o["name"] for o in restored["objects"]}
+    assert "Anchor" in obj_names and "TempSphere" not in obj_names
+    cam_lens = next(c["lens"] for c in restored["cameras"] if c["name"] == "MainCam")
+    assert abs(cam_lens - 50.0) < 1e-3

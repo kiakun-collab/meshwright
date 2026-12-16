@@ -81,14 +81,18 @@ edit.write("out.glb")   # raises CheckError(code=...) and writes nothing if veri
 Blender, through the declarative scene grammar or the guarded script runner:
 
 ```bash
-mw scene verbs                         # list all 65 Blender 5.x verbs (camera, render, objects, lights, materials, modifiers, anim, physics, IO)
+mw scene verbs                         # list all 76 Blender 5.x verbs (spatial, look, session, camera, render, objects, lights, materials, modifiers, anim, physics, IO)
 mw scene info scene.blend --detailed   # inspect objects, cameras, lights, materials, timeline and render settings
+mw scene place scene.blend --name Cup --on-top-of Table --align center --out out.blend   # relational placement (0-math, 0-float)
+mw scene check scene.blend clash --objects Props --against Table                         # BVH clash / clearance / camera visibility
+mw scene look scene.blend --target Table --sheet --mode clay --out sheet.png             # single labeled 4-view contact sheet
 mw scene camera scene.blend --dolly 0.8 --pan 10 --aim Hero --out moved.blend --render preview.png
 mw scene render scene.blend --out out.png --engine cycles --samples 32 --gpu
-mw scene apply scene.blend --spec ops.json --out out.blend --receipt receipt.json   # multi-step pipeline in one Blender boot
-mw scene convert model.blend model.glb # convert across BLEND/GLB/FBX/OBJ/STL/PLY/USD/Alembic
+mw scene apply scene.blend --spec ops.json --out out.blend --receipt receipt.json        # multi-step pipeline in one Blender boot
+mw scene diff before.blend after.blend --out diff.json                                   # structural channel-by-channel .blend diff
+mw scene convert model.blend model.glb                                                   # convert across BLEND/GLB/FBX/OBJ/STL/PLY/USD/Alembic
 mw scene daemon start --blend scene.blend   # warm headless worker (auto-started by default; '-' edits in RAM in milliseconds)
-mw scene camera - --dolly 0.5 --pan 10      # instant in-memory edit on the warm worker, then `mw scene save out.blend`
+mw scene checkpoint v1 && mw scene camera - --dolly 0.5 && mw scene rollback v1          # instant in-memory snapshot & rollback
 
 mw blender doctor                      # which Blender, which version, usable?
 mw blender new work/fix.py             # template: import GLB → your edit → export with read-back

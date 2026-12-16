@@ -18,10 +18,24 @@ from typing import Any
 
 from meshwright.bpy_ops.io_formats import save_blend
 from meshwright.bpy_ops.scene_engine import run_pipeline
+from meshwright.bpy_ops.scene_ops import cleanup_checkpoints
 from meshwright.bpy_ops.script_skeleton import parse_script_args, to_jsonable
 from meshwright.errors import CheckError
 
-_READ_ONLY_OPS = frozenset({"scene.info"})
+_READ_ONLY_OPS = frozenset(
+    {
+        "scene.info",
+        "spatial.bounds",
+        "spatial.clash",
+        "spatial.clearance",
+        "spatial.visibility",
+        "look.at",
+        "look.sheet",
+        "look.turntable",
+        "session.checkpoint",
+        "session.checkpoints",
+    }
+)
 
 
 def _file_sig(path: Path) -> tuple[str, int, int] | None:
@@ -235,6 +249,7 @@ def serve(state_path: Path, idle_timeout: float, token: str) -> int:
                 wfile.write(json.dumps(resp, ensure_ascii=False, separators=(",", ":")) + "\n")
                 wfile.flush()
     finally:
+        cleanup_checkpoints()
         srv.close()
         try:
             if state_path.is_file():

@@ -20,6 +20,7 @@ from meshwright.bpy_ops import (
     camera,
     io_formats,
     lighting,
+    look,
     materials,
     mesh_ops,
     modifiers,
@@ -29,6 +30,7 @@ from meshwright.bpy_ops import (
     rendering,
     rig_anim,
     scene_ops,
+    spatial,
 )
 from meshwright.bpy_ops.script_skeleton import TimingRecorder, run_guarded
 from meshwright.errors import CheckError
@@ -188,6 +190,52 @@ VERBS: dict[str, tuple[str, Callable[..., Any], str]] = {
     "io.import": ("io", io_formats.import_asset, "Import GLB/glTF, FBX, OBJ, STL, PLY, USD, Alembic or BLEND"),
     "io.export": ("io", io_formats.export_asset, "Export GLB/glTF, FBX, OBJ, STL, PLY, USD, Alembic or BLEND"),
     "io.save_blend": ("io", io_formats.save_blend, "Save .blend (optionally packing external resources)"),
+    # Spatial awareness & relational placement
+    "spatial.bounds": (
+        "spatial",
+        spatial.spatial_bounds,
+        "World AABB, center, size and bottom/top Z for objects or collections",
+    ),
+    "spatial.place": (
+        "spatial",
+        spatial.spatial_place,
+        "Relational placement: on_top_of, snap_to_floor, relative_to, align, gap, face_target",
+    ),
+    "spatial.clash": ("spatial", spatial.spatial_clash, "Exact evaluated BVH mesh-to-mesh overlap/clash check"),
+    "spatial.clearance": (
+        "spatial",
+        spatial.spatial_clearance,
+        "Exact surface-to-surface minimum distance and vertical gap between two meshes",
+    ),
+    "spatial.visibility": (
+        "spatial",
+        spatial.spatial_visibility,
+        "Camera frustum coverage and ray-cast occlusion check for objects",
+    ),
+    # Fast visual inspection & contact sheets
+    "look.at": (
+        "look",
+        look.look_at,
+        "Non-destructive temp-camera still aimed at any object, collection or coordinate",
+    ),
+    "look.sheet": (
+        "look",
+        look.look_sheet,
+        "Single labeled contact-sheet PNG of scene cameras or multi-angle views around a target",
+    ),
+    "look.turntable": (
+        "look",
+        look.look_turntable,
+        "360-degree evenly spaced turntable contact-sheet PNG around a target",
+    ),
+    # In-session transactional checkpoints
+    "session.checkpoint": ("session", scene_ops.session_checkpoint, "Save an instant named in-session snapshot"),
+    "session.rollback": ("session", scene_ops.session_rollback, "Restore a previously saved named checkpoint"),
+    "session.checkpoints": (
+        "session",
+        scene_ops.session_checkpoints,
+        "List active named checkpoints in the current session",
+    ),
 }
 
 

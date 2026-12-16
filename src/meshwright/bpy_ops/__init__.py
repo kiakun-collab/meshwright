@@ -35,6 +35,11 @@ from meshwright.bpy_ops.lighting import (
     create_light,
     kelvin_to_rgb,
 )
+from meshwright.bpy_ops.look import (
+    look_at,
+    look_sheet,
+    look_turntable,
+)
 from meshwright.bpy_ops.materials import (
     assign_material,
     build_node_tree,
@@ -119,6 +124,9 @@ from meshwright.bpy_ops.scene_ops import (
     scene_new,
     scene_timeline,
     scene_units,
+    session_checkpoint,
+    session_checkpoints,
+    session_rollback,
 )
 from meshwright.bpy_ops.script_skeleton import (
     TimingRecorder,
@@ -134,6 +142,13 @@ from meshwright.bpy_ops.shape_keys import (
     read_shape_key,
     remove_shape_key,
     write_shape_key,
+)
+from meshwright.bpy_ops.spatial import (
+    spatial_bounds,
+    spatial_clash,
+    spatial_clearance,
+    spatial_place,
+    spatial_visibility,
 )
 from meshwright.bpy_ops.weights import (
     normalize_and_limit,
@@ -197,6 +212,9 @@ __all__ = [
     "kelvin_to_rgb",
     "list_fcurves",
     "list_shape_keys",
+    "look_at",
+    "look_sheet",
+    "look_turntable",
     "move_camera",
     "normalize_and_limit",
     "normalize_triangles",
@@ -226,6 +244,9 @@ __all__ = [
     "scene_timeline",
     "scene_units",
     "separate_loose",
+    "session_checkpoint",
+    "session_checkpoints",
+    "session_rollback",
     "set_geonodes",
     "set_keyframes",
     "set_modifier",
@@ -233,6 +254,11 @@ __all__ = [
     "set_shading",
     "set_shape_key_value",
     "set_visibility",
+    "spatial_bounds",
+    "spatial_clash",
+    "spatial_clearance",
+    "spatial_place",
+    "spatial_visibility",
     "to_jsonable",
     "transform_object",
     "unparent_object",

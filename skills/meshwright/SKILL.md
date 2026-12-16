@@ -93,24 +93,23 @@ with `edit.append(values, "VEC3")`, and declare each JSON path you touch with
 
 ## Declarative Blender scenes (`mw scene`, everything except VSE editing)
 
-65 verified Blender 5.x verbs run inside a single guarded Blender session (scene/collections/append, objects/transforms/aim/hierarchy, BMesh modeling/UV, modifiers/Geometry Nodes, cameras/cinematography moves, lights with Kelvin + world/HDRI/volume, Principled BSDF + arbitrary shader node graphs, armatures/poses/constraints/slotted-action keyframes, rigidbody/cloth/force-field physics, EEVEE/Cycles GPU/Workbench rendering + multiview + animation + texture bake + Blender 5.x compositor, and GLB/FBX/OBJ/STL/PLY/USD/Alembic/BLEND I/O):
+76 verified Blender 5.x verbs run on a warm persistent headless Blender daemon (auto-started by default; auto-exits when idle): scene/collections/append, objects/transforms/aim/hierarchy, relational spatial placement & BVH clash/clearance/visibility checks, non-destructive `look.at`/`look.sheet`/`look.turntable` contact sheets, instant named checkpoints/rollback + `.blend` structural diff, BMesh modeling/UV, modifiers/Geometry Nodes, cameras/cinematography moves, lights with Kelvin + world/HDRI/volume, Principled BSDF + shader node graphs, armatures/poses/constraints/slotted-action keyframes, physics, EEVEE/Cycles GPU/Workbench rendering + Blender 5.x compositor, and multi-format I/O:
 
 ```bash
-mw scene verbs [--category camera] [--json]               # inspect all 65 verbs & parameters (no Blender boot)
+mw scene verbs [--category spatial] [--json]              # inspect all 76 verbs & parameters (no Blender boot)
 mw scene info scene.blend --detailed                      # objects, cameras, lights, materials, timeline, render
+mw scene place scene.blend --name Cup --on-top-of Table --align center --out out.blend
+mw scene check scene.blend clash --objects Props --against Table
+mw scene check scene.blend visibility --objects Hero --camera MainCam
+mw scene look scene.blend --target Hero --sheet --mode clay --out sheet.png
+mw scene look scene.blend --target Hero --turntable 6 --out turn.png
 mw scene camera scene.blend --dolly 0.8 --pan 10 --aim Hero --out moved.blend --render preview.png
-mw scene camera scene.blend --orbit-target Hero --orbit-azimuth 30 --orbit-elevation 5 --out orb.blend
 mw scene render scene.blend --out out.png --engine cycles --samples 32 --view-transform AgX --gpu
-mw scene render scene.blend --out views/ --all-cameras --engine eevee
-mw scene object scene.blend create --kind cube --name Box --location 0 0 1 --out out.blend
-mw scene light scene.blend create --name Key --type AREA --kelvin 4800 --energy 300 --aim Box --out out.blend
-mw scene material scene.blend create --name Metal --color '#2A6B6E' --metallic 0.8 --roughness 0.2 --object Box --out out.blend
-mw scene modifier scene.blend add --object Box --type BEVEL --props '{"width":0.05,"segments":3}' --out out.blend
-mw scene animate scene.blend keyframe --target Box --path rotation_deg --keys '[{"frame":1,"value":[0,0,0]},{"frame":24,"value":[0,0,90]}]' --out out.blend
+mw scene diff before.blend after.blend --out diff.json
 mw scene convert model.blend model.glb                    # BLEND/GLB/glTF/FBX/OBJ/STL/PLY/USD/Alembic
 mw scene apply [in.blend] --spec ops.json --out out.blend --receipt receipt.json --gpu
 mw scene daemon start --blend scene.blend                 # persistent warm headless worker (auto-started by default; auto-exits when idle)
-mw scene camera - --dolly 0.5 --pan 10                    # '-' / --session edits the in-memory scene directly (~2-15ms RPC, no reload)
+mw scene checkpoint v1 && mw scene camera - --dolly 0.5 && mw scene rollback v1   # '-' edits in RAM (~2-15ms RPC)
 mw scene save out.blend                                   # save the warm worker's in-memory scene to disk (pass --no-daemon for isolated runs)
 ```
 

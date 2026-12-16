@@ -160,8 +160,13 @@ def render_still(
     if render_kwargs:
         configure_render(**render_kwargs)
     prev_cam = sc.camera
+    saved_markers: list[tuple[Any, Any]] = []
     if camera is not None:
         sc.camera = _resolve_camera(camera)
+        for marker in sc.timeline_markers:
+            if marker.camera is not None:
+                saved_markers.append((marker, marker.camera))
+                marker.camera = None
     if sc.camera is None:
         raise CheckError("MISSING_CAMERA", "Scene has no active camera to render", "blocked")
     if frame is not None:
@@ -180,6 +185,8 @@ def render_still(
     try:
         bpy.ops.render.render(write_still=True)
     finally:
+        for marker, mcam in saved_markers:
+            marker.camera = mcam
         if camera is not None:
             sc.camera = prev_cam
 

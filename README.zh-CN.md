@@ -67,14 +67,18 @@ edit.write("out.glb")   # 核对不过会抛出带 code 的 CheckError，并且�
 通过声明式场景语法或受控入口跑 Blender（覆盖除 VSE 剪辑外的全部核心功能）：
 
 ```bash
-mw scene verbs                         # 列出全部 65 个 Blender 5.x 声明式动词（镜头/渲染/物体/建模/修改器/几何节点/灯光/材质/骨骼动画/物理/合成/多格式 IO）
+mw scene verbs                         # 列出全部 76 个 Blender 5.x 声明式动词（空间感知/拼图速览/快照回滚/镜头/渲染/建模/修改器/灯光/材质/骨骼动画/物理/合成/多格式 IO）
 mw scene info scene.blend --detailed   # 查看物体、相机、灯光、材质、时间线与渲染设置
+mw scene place scene.blend --name Cup --on-top-of Table --align center --out out.blend   # 关系式摆放（自动贴顶/贴地/对齐，免手算坐标）
+mw scene check scene.blend clash --objects Props --against Table                         # BVH 穿模检测 / 表面间距 / 相机视锥与遮挡检查
+mw scene look scene.blend --target Table --sheet --mode clay --out sheet.png             # 一键输出带标签的四视图/多机位拼图 Contact Sheet
 mw scene camera scene.blend --dolly 0.8 --pan 10 --aim Hero --out moved.blend --render preview.png
 mw scene render scene.blend --out out.png --engine cycles --samples 32 --gpu
-mw scene apply scene.blend --spec ops.json --out out.blend --receipt receipt.json   # 一次启动执行整套多步管线
-mw scene convert model.blend model.glb # 跨格式互转 BLEND/GLB/FBX/OBJ/STL/PLY/USD/Alembic
+mw scene apply scene.blend --spec ops.json --out out.blend --receipt receipt.json        # 一次启动执行整套多步管线
+mw scene diff before.blend after.blend --out diff.json                                   # 按通道对比两版 .blend 的结构差异
+mw scene convert model.blend model.glb                                                   # 跨格式互转 BLEND/GLB/FBX/OBJ/STL/PLY/USD/Alembic
 mw scene daemon start --blend scene.blend   # 常驻无头 Blender 守护进程（默认自动启用，空闲自动退出；用 '-' 内存会话毫秒级连续操作）
-mw scene camera - --dolly 0.5 --pan 10      # 直接在常驻内存中运镜，最后 `mw scene save out.blend` 落盘
+mw scene checkpoint v1 && mw scene camera - --dolly 0.5 && mw scene rollback v1          # 命名快照与毫秒级一键回滚，最后 `mw scene save out.blend` 落盘
 
 mw blender doctor                      # 会用哪个 Blender、什么版本、能不能用（Windows 自动发现 5.x 版本目录）
 mw blender new work/fix.py             # 从模板生成脚本：导入 GLB → 你的修改 → 导出并回读核对

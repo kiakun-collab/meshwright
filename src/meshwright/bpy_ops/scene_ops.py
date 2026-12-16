@@ -348,3 +348,79 @@ def scene_append(
         "link": bool(link),
         "loaded": [item.name for item in loaded],
     }
+
+
+# Session-scoped checkpoint store (survives across RPC calls inside the warm daemon).
+_CHECKPOINT_DIR: Path | None = None
+_CHECKPOINTS: dict[str, dict[str, Any]] = {}
+
+
+def _checkpoint_root() -> Path:
+    import os
+    import tempfile
+
+    global _CHECKPOINT_DIR
+    if _CHECKPOINT_DIR is None or not _CHECKPOINT_DIR.is_dir():
+        _CHECKPOINT_DIR = Path(tempfile.mkdtemp(prefix=f"mw_ckpt_{os.getpid()}_"))
+    return _CHECKPOINT_DIR
+
+
+def cleanup_checkpoints() -> None:
+    """Delete temporary checkpoint files created in this Blender process."""
+    import shutil
+
+    global _CHECKPOINT_DIR
+    _CHECKPOINTS.clear()
+    if _CHECKPOINT_DIR is not None and _CHECKPOINT_DIR.is_dir():
+        shutil.rmtree(_CHECKPOINT_DIR, ignore_errors=True)
+    _CHECKPOINT_DIR = None
+
+
+def session_checkpoint(name: str = "default") -> dict[str, Any]:
+    """Save an instant uncompressed in-session snapshot that can be restored with ``session.rollback``."""
+    import time
+
+    import bpy
+
+    safe = "".join(ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in str(name)).strip("_") or "default"
+    dst = _checkpoint_root() / f"{safe}.blend"
+    bpy.context.preferences.filepaths.save_version = 0
+    bpy.ops.wm.save_as_mainfile(filepath=str(dst), compress=False, copy=True)
+    if not dst.is_file() or dst.stat().st_size == 0:
+        raise CheckError("CHECKPOINT_FAILED", f"Failed to write checkpoint '{name}'", "error")
+    meta = {
+        "name": str(name),
+        "path": str(dst),
+        "bytes": dst.stat().st_size,
+        "objects": len(bpy.context.scene.objects),
+        "active_camera": bpy.context.scene.camera.name if bpy.context.scene.camera else None,
+        "timestamp": round(time.time(), 3),
+    }
+    _CHECKPOINTS[str(name)] = meta
+    return dict(meta)
+
+
+def session_rollback(name: str = "default") -> dict[str, Any]:
+    """Restore a previously saved named checkpoint into the live Blender session."""
+    import bpy
+
+    meta = _CHECKPOINTS.get(str(name))
+    if meta is None or not Path(meta["path"]).is_file():
+        avail = sorted(_CHECKPOINTS.keys())
+        raise CheckError("CHECKPOINT_NOT_FOUND", f"Checkpoint '{name}' not found (available: {avail})", "blocked")
+    bpy.ops.wm.open_mainfile(filepath=meta["path"])
+    return {
+        "restored": str(name),
+        "objects": len(bpy.context.scene.objects),
+        "active_camera": bpy.context.scene.camera.name if bpy.context.scene.camera else None,
+    }
+
+
+def session_checkpoints() -> dict[str, Any]:
+    """List all active named checkpoints in the current session."""
+    rows = [
+        {"name": k, "objects": v["objects"], "bytes": v["bytes"], "timestamp": v["timestamp"]}
+        for k, v in _CHECKPOINTS.items()
+        if Path(v["path"]).is_file()
+    ]
+    return {"count": len(rows), "checkpoints": rows}
