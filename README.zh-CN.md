@@ -64,13 +64,21 @@ edit.write_track(animation="walk", node=tail, path="rotation", times=[0, 1],
 edit.write("out.glb")   # 核对不过会抛出带 code 的 CheckError，并且什么都不写
 ```
 
-通过统一入口跑 Blender：
+通过声明式场景语法或受控入口跑 Blender（覆盖除 VSE 剪辑外的全部核心功能）：
 
 ```bash
-mw blender doctor                      # 会用哪个 Blender、什么版本、能不能用
+mw scene verbs                         # 列出全部 65 个 Blender 5.x 声明式动词（镜头/渲染/物体/建模/修改器/几何节点/灯光/材质/骨骼动画/物理/合成/多格式 IO）
+mw scene info scene.blend --detailed   # 查看物体、相机、灯光、材质、时间线与渲染设置
+mw scene camera scene.blend --dolly 0.8 --pan 10 --aim Hero --out moved.blend --render preview.png
+mw scene render scene.blend --out out.png --engine cycles --samples 32 --gpu
+mw scene apply scene.blend --spec ops.json --out out.blend --receipt receipt.json   # 一次启动执行整套多步管线
+mw scene convert model.blend model.glb # 跨格式互转 BLEND/GLB/FBX/OBJ/STL/PLY/USD/Alembic
+
+mw blender doctor                      # 会用哪个 Blender、什么版本、能不能用（Windows 自动发现 5.x 版本目录）
 mw blender new work/fix.py             # 从模板生成脚本：导入 GLB → 你的修改 → 导出并回读核对
 mw blender check work/fix.py           # 找出 Blender 4.1–5.x 已删除的接口；装了 ruff/pyright 就一起跑
 mw blender run work/fix.py --timeout 300 --out-dir work -- in.glb out.glb result.json
+mw blender run work/inspect.py --blend scene.blend --out-dir work    # 先打开已有 .blend 再执行脚本
 ```
 
 更多例子见 [`examples/`](examples/)。

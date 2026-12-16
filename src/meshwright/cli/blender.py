@@ -18,6 +18,7 @@ def add_arguments(parser):
     run = sub.add_parser("run", help="run a script file in background Blender",
                          description="Run a Blender script file headless. Arguments after -- go to the script.")
     run.add_argument("script", type=Path)
+    run.add_argument("--blend", type=Path, help="open this .blend file before running the script")
     run.add_argument("--timeout", type=float, default=600.0, help="seconds (default 600)")
     run.add_argument("--out-dir", type=Path, help="directory for blender_<script>.log")
     run.add_argument("--log", type=Path, help="explicit log path")
@@ -54,8 +55,8 @@ def _run(args):
 
     extra = ["-t", str(args.threads)] if args.threads else []
     res = run_script(
-        args.script, args.script_args, out_dir=args.out_dir, log_path=args.log, timeout=args.timeout,
-        use_gpu=args.gpu, extra_blender_args=extra, blender_bin=args.blender,
+        args.script, args.script_args, blend_file=args.blend, out_dir=args.out_dir, log_path=args.log,
+        timeout=args.timeout, use_gpu=args.gpu, extra_blender_args=extra, blender_bin=args.blender,
         min_version=args.min_version, allow_version_mismatch=args.allow_version_mismatch,
     )
     if args.print_log and res.log_path and Path(res.log_path).is_file():

@@ -100,16 +100,94 @@ class BlenderRunResult:
         return asdict(self)
 
 
+def _windows_blender_candidates() -> list[Path]:
+    """Discover installed Blender binaries on Windows, newest version first.
+
+    Official Windows installers create versioned directories such as
+    ``C:\\Program Files\\Blender Foundation\\Blender 5.3\\blender.exe``.
+    """
+    roots: list[Path] = []
+    for env_key in ("ProgramFiles", "ProgramFiles(x86)"):
+        val = os.environ.get(env_key, "").strip()
+        if val:
+            roots.append(Path(val) / "Blender Foundation")
+    local_app = os.environ.get("LOCALAPPDATA", "").strip()
+    if local_app:
+        roots.append(Path(local_app) / "Programs" / "Blender Foundation")
+
+    versioned: list[tuple[tuple[int, ...], Path]] = []
+    seen: set[Path] = set()
+    for root in dict.fromkeys(roots):
+        if not root.is_dir():
+            continue
+        try:
+            entries = list(root.iterdir())
+        except OSError:
+            continue
+        for entry in entries:
+            if not entry.is_dir() or not entry.name.lower().startswith("blender"):
+                continue
+            exe = entry / "blender.exe"
+            if exe.is_file() and exe not in seen:
+                seen.add(exe)
+                versioned.append((_version_tuple(entry.name), exe))
+
+    versioned.sort(key=lambda item: item[0], reverse=True)
+    candidates = [exe for _, exe in versioned]
+    for env_key in ("ProgramFiles(x86)", "ProgramFiles"):
+        val = os.environ.get(env_key, "").strip()
+        if not val:
+            continue
+        steam = Path(val) / "Steam" / "steamapps" / "common" / "Blender" / "blender.exe"
+        if steam.is_file() and steam not in seen:
+            seen.add(steam)
+            candidates.append(steam)
+    return candidates
+
+
+def _platform_default_candidates() -> list[Path]:
+    if sys.platform == "win32":
+        discovered = _windows_blender_candidates()
+        for raw in _PLATFORM_DEFAULTS["win32"]:
+            p = Path(raw)
+            if p not in discovered:
+                discovered.append(p)
+        return discovered
+    key = "linux" if sys.platform.startswith("linux") else sys.platform
+    return [Path(c) for c in _PLATFORM_DEFAULTS.get(key, [])]
+
+
 @contextmanager
 def gpu_lock(path: Path | None = None):
-    """Serialize GPU-heavy runs across processes (POSIX ``flock``; no-op on Windows)."""
-    try:
-        import fcntl
-    except ImportError:  # Windows
-        yield
-        return
+    """Serialize GPU-heavy runs across processes (POSIX ``flock``, Windows ``msvcrt``)."""
     target = path or default_gpu_lock()
     target.parent.mkdir(parents=True, exist_ok=True)
+    if os.name == "nt":
+        import msvcrt
+
+        with open(target, "a+b") as lock:
+            lock.seek(0, os.SEEK_END)
+            if lock.tell() == 0:
+                lock.write(b"\0")
+                lock.flush()
+            while True:
+                lock.seek(0)
+                try:
+                    msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+                    break
+                except OSError:
+                    time.sleep(0.05)
+            try:
+                yield
+            finally:
+                lock.seek(0)
+                try:
+                    msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
+                except OSError:
+                    pass
+        return
+    import fcntl
+
     with open(target, "a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         yield
@@ -125,10 +203,9 @@ def resolve_blender_binary(explicit: str | Path | None = None) -> Path:
     found = shutil.which("blender")
     if found:
         return Path(found)
-    key = "linux" if sys.platform.startswith("linux") else sys.platform
-    for candidate in _PLATFORM_DEFAULTS.get(key, []):
-        if Path(candidate).is_file():
-            return Path(candidate)
+    for candidate in _platform_default_candidates():
+        if candidate.is_file():
+            return candidate
     return Path("blender")
 
 
@@ -277,7 +354,16 @@ def _read_tail(path: Path, limit: int = 4000) -> str:
 
 def _kill_process_tree(proc: subprocess.Popen[bytes]) -> None:
     if os.name == "nt":
-        proc.kill()
+        # Terminate Blender and any child processes it spawned (e.g. subprocess workers).
+        try:
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                capture_output=True, timeout=15, stdin=subprocess.DEVNULL, check=False,
+            )
+        except Exception:
+            pass
+        if proc.poll() is None:
+            proc.kill()
         try:
             proc.wait(timeout=5.0)
         except subprocess.TimeoutExpired:
@@ -301,6 +387,7 @@ def run_script(
     script: str | Path,
     args: tuple[Any, ...] | list[Any] = (),
     *,
+    blend_file: str | Path | None = None,
     out_dir: str | Path | None = None,
     log_path: str | Path | None = None,
     timeout: float = DEFAULT_TIMEOUT,
@@ -343,6 +430,17 @@ def run_script(
             script_path=str(script_path),
         )
 
+    resolved_blend: Path | None = None
+    if blend_file is not None:
+        resolved_blend = Path(blend_file).expanduser().resolve()
+        if not resolved_blend.is_file():
+            return BlenderRunResult(
+                status="blocked", returncode=None, exit_code=EXIT_BLOCKED,
+                reason_code="BLEND_NOT_FOUND",
+                reason_detail=f"Blend file not found: {resolved_blend}",
+                script_path=str(script_path), script_sha256=sha,
+            )
+
     binary = resolve_blender_binary(blender_bin)
     deps = _deps_dir(deps_dir)
     ok, err_code, err_detail, binary, version = check_environment(
@@ -376,6 +474,7 @@ def run_script(
         "--disable-autoexec",
         "--python-exit-code", "1",
         *[str(x) for x in extra_blender_args],
+        *([str(resolved_blend)] if resolved_blend is not None else []),
         "--python", str(BOOTSTRAP),
         "--python", str(script_path),
         "--",

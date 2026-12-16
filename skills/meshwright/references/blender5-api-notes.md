@@ -51,6 +51,12 @@ with bpy.context.temp_override(active_object=obj, object=obj, selected_objects=[
 Inline code is unreviewable and leaves no trace. Write a file and run it with
 `mw blender run`; the runner hashes and logs every script it runs.
 
+## Compositor node group (BL5-007)
+
+`CompositorNodeComposite` was removed in Blender 5.0. Use a `CompositorNodeTree` assigned to
+`scene.compositing_node_group` with an `OUTPUT` color socket (`ng.interface.new_socket("Image", in_out="OUTPUT", socket_type="NodeSocketColor")`)
+and connect `CompositorNodeRLayers` → effects → `NodeGroupOutput`, or use `meshwright.bpy_ops.rendering.configure_compositor()`.
+
 ## Data access
 
 - Bulk read/write mesh and vertex-group data with `foreach_get` / `foreach_set` into

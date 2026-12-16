@@ -22,17 +22,61 @@ from meshwright.result import EXIT_BLOCKED, EXIT_ERROR, EXIT_NOT_NEEDED, EXIT_OK
 _ENV_OK, _, _ENV_REASON, _, _ = runner.check_environment()
 requires_blender = pytest.mark.skipif(not _ENV_OK, reason=_ENV_REASON or "a Blender 5.x executable is required")
 HUMANOID = Path(__file__).resolve().parent / "data" / "humanoid.glb"
-posix_only = pytest.mark.skipif(os.name == "nt", reason="fake Blender executables are POSIX shell scripts")
 
 # Built at runtime so this file never contains the flag the static check bans.
 PYTHON_EXPR = "--python" + "-expr"
 
 
+def _pid_is_alive(pid: int) -> bool:
+    if os.name == "nt":
+        import ctypes
+
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        STILL_ACTIVE = 259
+        handle = ctypes.windll.kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+        if not handle:
+            return False
+        try:
+            code = ctypes.c_ulong()
+            if not ctypes.windll.kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                return False
+            return code.value == STILL_ACTIVE
+        finally:
+            ctypes.windll.kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
 def _fake_blender(tmp_path: Path, version: str = "5.2.2", name: str = "fake_blender") -> Path:
-    """A shell script that answers ``--version`` and otherwise records its argv and env.
+    """A small executable that answers ``--version`` and otherwise records its argv and env.
 
     Exit status comes from ``FAKE_EXIT`` (default 0).
     """
+    if os.name == "nt":
+        helper = tmp_path / f"_{name}_impl.py"
+        helper.write_text(
+            "import os, sys\n"
+            "from pathlib import Path\n"
+            "argv = sys.argv[1:]\n"
+            "if argv and argv[0] == '--version':\n"
+            f"    print('Blender {version}')\n"
+            "    sys.exit(0)\n"
+            "d = Path(__file__).resolve().parent\n"
+            "(d / 'argv.txt').write_text('\\n'.join(argv) + '\\n', encoding='utf-8')\n"
+            "env_lines = [f'{k}={v}' for k, v in os.environ.items()]\n"
+            "(d / 'env.txt').write_text('\\n'.join(env_lines) + '\\n', encoding='utf-8')\n"
+            "print('FAKE_BLENDER_RAN')\n"
+            "sys.exit(int(os.environ.get('FAKE_EXIT', '0')))\n",
+            encoding="utf-8",
+        )
+        cmd_name = name if name.lower().endswith(".cmd") else f"{name}.cmd"
+        fake = tmp_path / cmd_name
+        fake.write_text(f'@echo off\r\n"{sys.executable}" "{helper}" %*\r\n', encoding="utf-8")
+        return fake
+
     fake = tmp_path / name
     fake.write_text(
         "#!/bin/sh\n"
@@ -60,7 +104,6 @@ def _script(tmp_path: Path, name: str, body: str) -> Path:
 # --------------------------------------------------------------------------- environment
 
 
-@posix_only
 def test_environment_checks_version_and_deps(tmp_path, monkeypatch):
     monkeypatch.delenv("MESHWRIGHT_BLENDER_MIN", raising=False)
     monkeypatch.delenv("MESHWRIGHT_BLENDER_DEPS", raising=False)
@@ -111,14 +154,13 @@ def test_environment_reports_missing_binary(tmp_path):
     assert binary == tmp_path / "no_such_blender"
 
 
-@posix_only
 def test_resolve_blender_binary_order(tmp_path, monkeypatch):
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     on_path = _fake_blender(bin_dir, name="blender")
     monkeypatch.delenv("MESHWRIGHT_BLENDER", raising=False)
     monkeypatch.setenv("PATH", str(bin_dir))
-    assert runner.resolve_blender_binary() == on_path
+    assert runner.resolve_blender_binary().resolve() == on_path.resolve()
 
     from_env = tmp_path / "env_blender"
     monkeypatch.setenv("MESHWRIGHT_BLENDER", str(from_env))
@@ -132,8 +174,21 @@ def test_resolve_blender_binary_order(tmp_path, monkeypatch):
     monkeypatch.setenv("MESHWRIGHT_BLENDER", "  ")
     monkeypatch.setenv("PATH", str(tmp_path / "empty_path"))
     fallback = runner.resolve_blender_binary()
-    key = "linux" if sys.platform.startswith("linux") else sys.platform
-    assert str(fallback) in runner._PLATFORM_DEFAULTS.get(key, []) or fallback == Path("blender")
+    assert fallback in runner._platform_default_candidates() or fallback == Path("blender")
+
+
+def test_windows_blender_candidates_prefers_newest_version(tmp_path, monkeypatch):
+    pf = tmp_path / "Program Files"
+    for folder in ("Blender", "Blender 4.5", "Blender 5.2", "Blender 5.3"):
+        exe = pf / "Blender Foundation" / folder / "blender.exe"
+        exe.parent.mkdir(parents=True)
+        exe.write_bytes(b"")
+    monkeypatch.setenv("ProgramFiles", str(pf))
+    monkeypatch.setenv("ProgramFiles(x86)", str(tmp_path / "missing_x86"))
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "missing_local"))
+
+    found = runner._windows_blender_candidates()
+    assert [p.parent.name for p in found] == ["Blender 5.3", "Blender 5.2", "Blender 4.5", "Blender"]
 
 
 # --------------------------------------------------------------------------- run_script without Blender
@@ -157,20 +212,26 @@ def test_missing_script_and_missing_blender(tmp_path):
     assert res.status == "error" and res.reason_code == "SCRIPT_NOT_FOUND" and res.exit_code == EXIT_ERROR
 
     script = _script(tmp_path, "s.py", "print('x')\n")
+    res = runner.run_script(script, blend_file=tmp_path / "missing.blend", blender_bin=tmp_path / "missing",
+                            usage_log=tmp_path / "usage.jsonl")
+    assert res.status == "blocked" and res.reason_code == "BLEND_NOT_FOUND" and res.exit_code == EXIT_BLOCKED
+    assert not (tmp_path / "usage.jsonl").exists()
+
     res = runner.run_script(script, blender_bin=tmp_path / "missing", usage_log=tmp_path / "usage.jsonl")
     assert res.status == "blocked" and res.reason_code == "BLENDER_NOT_FOUND" and res.exit_code == EXIT_BLOCKED
     assert res.script_sha256 and res.returncode is None
 
 
-@posix_only
 def test_run_script_command_line_and_env(tmp_path, monkeypatch):
     monkeypatch.delenv("MESHWRIGHT_BLENDER_DEPS", raising=False)
     fake = _fake_blender(tmp_path)
     script = _script(tmp_path, "edit.py", "print('x')\n")
+    blend = tmp_path / "scene.blend"
+    blend.write_bytes(b"BLENDER")
     deps = tmp_path / "deps"
     deps.mkdir()
     res = runner.run_script(
-        script, ["in.glb", 42], out_dir=tmp_path / "out", blender_bin=fake, deps_dir=deps,
+        script, ["in.glb", 42], blend_file=blend, out_dir=tmp_path / "out", blender_bin=fake, deps_dir=deps,
         extra_blender_args=["-t", "2"], usage_log=tmp_path / "usage.jsonl",
     )
     assert res.status == "ok" and res.exit_code == EXIT_OK and res.returncode == 0
@@ -181,6 +242,7 @@ def test_run_script_command_line_and_env(tmp_path, monkeypatch):
     argv = (tmp_path / "argv.txt").read_text(encoding="utf-8").splitlines()
     assert argv[:4] == ["--background", "--factory-startup", "--disable-autoexec", "--python-exit-code"]
     assert argv[argv.index("-t") + 1] == "2"
+    assert argv[argv.index("--python") - 1] == str(blend.resolve())
     tail = argv[argv.index("--python"):]
     assert tail == ["--python", str(runner.BOOTSTRAP), "--python", str(script.resolve()), "--", "in.glb", "42"]
 
@@ -196,7 +258,6 @@ def test_run_script_command_line_and_env(tmp_path, monkeypatch):
     assert rows[-1]["script_sha256"] == res.script_sha256 and rows[-1]["in_library"] is False
 
 
-@posix_only
 @pytest.mark.parametrize(
     ("fake_exit", "status", "reason", "exit_code"),
     [
@@ -215,8 +276,9 @@ def test_exit_status_classification(tmp_path, fake_exit, status, reason, exit_co
     assert res.returncode == int(fake_exit)
 
 
-@posix_only
 def test_custom_gate_status_and_gpu_lock(tmp_path, monkeypatch):
+    import subprocess
+
     monkeypatch.setenv("MESHWRIGHT_GPU_LOCK", str(tmp_path / "gpu.lock"))
     fake = _fake_blender(tmp_path)
     script = _script(tmp_path, "s.py", "pass\n")
@@ -234,8 +296,24 @@ def test_custom_gate_status_and_gpu_lock(tmp_path, monkeypatch):
     assert seen and seen[0][0] == 0
     assert (tmp_path / "gpu.lock").exists() and res.gpu_lock_wait_s >= 0.0
 
-    with runner.gpu_lock(tmp_path / "other.lock"):
-        assert (tmp_path / "other.lock").exists()
+    # Verify cross-process exclusion works on both POSIX and Windows.
+    other = tmp_path / "other.lock"
+    child_code = (
+        "import time\n"
+        "from pathlib import Path\n"
+        "from meshwright.blender.runner import gpu_lock\n"
+        f"with gpu_lock(Path({str(other)!r})):\n"
+        "    print(f'ACQUIRED {time.monotonic():.4f}', flush=True)\n"
+    )
+    with runner.gpu_lock(other):
+        proc = subprocess.Popen([sys.executable, "-c", child_code], stdout=subprocess.PIPE, text=True)
+        time.sleep(0.35)
+        assert proc.poll() is None, "second process acquired GPU lock while parent still held it"
+        release_t = time.monotonic()
+    out, _ = proc.communicate(timeout=10)
+    assert proc.returncode == 0
+    acquired_t = float(out.strip().split()[-1])
+    assert acquired_t >= release_t - 0.05
 
 
 # --------------------------------------------------------------------------- usage log
@@ -376,7 +454,6 @@ def test_cli_blender_new_and_check(tmp_path, capsys):
     assert report["pattern_findings"][0]["code"] == "BL5-001"
 
 
-@posix_only
 def test_cli_blender_doctor(tmp_path, capsys):
     old = _fake_blender(tmp_path, version="4.2.0")
     assert mw_main(["blender", "doctor", "--blender", str(old)]) == EXIT_BLOCKED
@@ -462,16 +539,17 @@ def test_timeout_kills_process_group(tmp_path):
     assert elapsed < 30.0
     assert pid_file.is_file(), f"the hang script never started its child:\n{res.stdout_tail}"
 
-    # The grandchild ignores SIGTERM; it must still be gone (killed with the group).
+    # The grandchild ignores SIGTERM; it must still be gone (killed with the group/tree).
     child_pid = int(pid_file.read_text().strip())
     deadline = time.monotonic() + 5.0
     while True:
-        try:
-            os.kill(child_pid, 0)
-        except ProcessLookupError:
+        if not _pid_is_alive(child_pid):
             break
         if time.monotonic() > deadline:
-            os.kill(child_pid, 9)
+            try:
+                os.kill(child_pid, 9)
+            except OSError:
+                pass
             pytest.fail("a process started by the timed-out script survived the process-group kill")
         time.sleep(0.1)
 
@@ -579,6 +657,33 @@ def test_cli_blender_run_and_doctor(tmp_path, capsys):
 
     assert mw_main(["blender", "doctor"]) == EXIT_OK
     assert json.loads(capsys.readouterr().out)["ok"] is True
+
+    # --blend opens an existing .blend file before executing the script.
+    blend_path = tmp_path / "marker.blend"
+    make_blend = _script(
+        tmp_path,
+        "make_blend.py",
+        "import bpy\n"
+        "from meshwright.bpy_ops.script_skeleton import parse_script_args\n"
+        "bpy.ops.wm.read_homefile(use_empty=True, use_factory_startup=True)\n"
+        "bpy.ops.mesh.primitive_cube_add()\n"
+        "bpy.context.active_object.name = 'MW_MARKER_CUBE'\n"
+        "bpy.ops.wm.save_as_mainfile(filepath=parse_script_args()[0])\n",
+    )
+    assert mw_main(["blender", "run", str(make_blend), "--out-dir", str(tmp_path), "--", str(blend_path)]) == EXIT_OK
+    capsys.readouterr()
+    check_blend = _script(
+        tmp_path,
+        "check_blend.py",
+        "import bpy\n"
+        "assert 'MW_MARKER_CUBE' in bpy.data.objects, list(bpy.data.objects.keys())\n"
+        "print('FOUND_MARKER_CUBE')\n",
+    )
+    assert mw_main([
+        "blender", "run", str(check_blend), "--blend", str(blend_path),
+        "--out-dir", str(tmp_path), "--print-log",
+    ]) == EXIT_OK
+    assert "FOUND_MARKER_CUBE" in capsys.readouterr().out
 
 
 @pytest.mark.blender

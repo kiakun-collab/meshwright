@@ -51,6 +51,11 @@ BANNED_RULES: tuple[tuple[str, re.Pattern[str], str], ...] = (
         re.compile(r"""\b(?:act|action)\.fc""" + r"""urves\b"""),
         "Action.fcurves was removed in Blender 5.0; use meshwright.bpy_ops.actions or channelbag.fcurves",
     ),
+    (
+        "BL5-007",
+        re.compile(r"""CompositorNodeCompo""" + r"""site\b"""),
+        "CompositorNodeComposite was removed in Blender 5.0; use scene.compositing_node_group + NodeGroupOutput",
+    ),
 )
 
 

@@ -78,13 +78,21 @@ edit.set_weights(mesh="Body", columns={"Spine": per_vertex_weights})
 edit.write("out.glb")   # raises CheckError(code=...) and writes nothing if verification fails
 ```
 
-Blender, through the guarded runner:
+Blender, through the declarative scene grammar or the guarded script runner:
 
 ```bash
+mw scene verbs                         # list all 65 Blender 5.x verbs (camera, render, objects, lights, materials, modifiers, anim, physics, IO)
+mw scene info scene.blend --detailed   # inspect objects, cameras, lights, materials, timeline and render settings
+mw scene camera scene.blend --dolly 0.8 --pan 10 --aim Hero --out moved.blend --render preview.png
+mw scene render scene.blend --out out.png --engine cycles --samples 32 --gpu
+mw scene apply scene.blend --spec ops.json --out out.blend --receipt receipt.json   # multi-step pipeline in one Blender boot
+mw scene convert model.blend model.glb # convert across BLEND/GLB/FBX/OBJ/STL/PLY/USD/Alembic
+
 mw blender doctor                      # which Blender, which version, usable?
 mw blender new work/fix.py             # template: import GLB → your edit → export with read-back
 mw blender check work/fix.py           # flags APIs removed in Blender 4.1–5.x; runs ruff/pyright if present
 mw blender run work/fix.py --timeout 300 --out-dir work -- in.glb out.glb result.json
+mw blender run work/inspect.py --blend scene.blend --out-dir work    # open an existing .blend first
 ```
 
 Inside the script, `import meshwright.bpy_ops` gives helpers that read back what they
@@ -121,7 +129,7 @@ and records `UNDECLARED_CHANNEL_CHANGE` in the receipt.
 
 | variable | default | purpose |
 | --- | --- | --- |
-| `MESHWRIGHT_BLENDER` | `blender` on PATH, then the platform's usual location | Blender executable |
+| `MESHWRIGHT_BLENDER` | `blender` on PATH, then platform installs (incl. versioned `Blender 5.x` dirs on Windows) | Blender executable |
 | `MESHWRIGHT_BLENDER_MIN` | `5.0` | minimum accepted Blender version |
 | `MESHWRIGHT_BLENDER_DEPS` | — | extra directory appended to Blender's `sys.path` (wheels built for Blender's Python) |
 | `MESHWRIGHT_GPU_LOCK` | `<tmp>/meshwright_gpu.lock` | lock shared by runs started with `--gpu` |

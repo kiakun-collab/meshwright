@@ -1,0 +1,491 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Tests for ``mw scene`` declarative Blender grammar across all 11 domains (excluding VSE)."""
+
+from __future__ import annotations
+
+import json
+
+import pytest
+
+from meshwright.blender import runner, static_check
+from meshwright.cli.main import main as mw_main
+from meshwright.cli.scene import VERB_CATALOG
+from meshwright.result import EXIT_BLOCKED, EXIT_OK
+
+_ENV_OK, _, _ENV_REASON, _, _ = runner.check_environment()
+requires_blender = pytest.mark.skipif(not _ENV_OK, reason=_ENV_REASON or "a Blender 5.x executable is required")
+
+
+def test_verb_catalog_matches_scene_engine():
+    from meshwright.bpy_ops.scene_engine import VERBS
+
+    cli_ops = [r["op"] for r in VERB_CATALOG]
+    engine_ops = list(VERBS.keys())
+    assert cli_ops == engine_ops
+    assert len(cli_ops) >= 60
+
+
+def test_cli_scene_verbs_listing(capsys):
+    assert mw_main(["scene", "verbs"]) == EXIT_OK
+    out = capsys.readouterr().out
+    assert "camera.move" in out and "render.still" in out and "compositor.set" in out
+
+    assert mw_main(["scene", "verbs", "--category", "camera", "--json"]) == EXIT_OK
+    rows = json.loads(capsys.readouterr().out)
+    assert [r["op"] for r in rows] == ["camera.create", "camera.set", "camera.move", "camera.activate", "camera.frame"]
+
+
+def test_static_check_catches_bl5_007_compositor(tmp_path):
+    bad = tmp_path / "old_comp.py"
+    bad.write_text("import bpy\nnode = tree.nodes.new('CompositorNodeComposite')\n", encoding="utf-8")
+    report = static_check.run_static_check([bad], run_ruff=False, run_pyright=False)
+    assert not report["ok"]
+    assert [(f["code"], f["line"]) for f in report["pattern_findings"]] == [("BL5-007", 2)]
+
+
+def test_scene_engine_passes_static_check():
+    bpy_ops_dir = runner.PACKAGE_DIR / "bpy_ops"
+    py_files = sorted(bpy_ops_dir.glob("*.py"))
+    report = static_check.run_static_check(py_files, run_ruff=False, run_pyright=False)
+    assert report["ok"], report["pattern_findings"]
+
+
+@pytest.mark.blender
+@requires_blender
+def test_scene_apply_full_domain_pipeline(tmp_path, capsys):
+    """End-to-end single-session pipeline exercising objects, BMesh, modifiers, GeoNodes,
+    materials/nodes, lighting/Kelvin/world, camera moves, rigging/keyframes, physics,
+    compositor, EEVEE/Cycles rendering, multiview, animation, texture bake and multi-format IO."""
+    blend_out = tmp_path / "full_scene.blend"
+    still_eevee = tmp_path / "still_eevee.png"
+    still_cycles = tmp_path / "still_cycles.png"
+    multiview_dir = tmp_path / "multiview"
+    anim_dir = tmp_path / "anim"
+    bake_png = tmp_path / "bake_diffuse.png"
+    out_glb = tmp_path / "export.glb"
+    out_obj = tmp_path / "export.obj"
+    out_stl = tmp_path / "export.stl"
+    receipt_json = tmp_path / "receipt.json"
+
+    ops = [
+        {"op": "scene.new"},
+        {"op": "scene.units", "system": "METRIC", "scale_length": 1.0, "length_unit": "METERS"},
+        {"op": "scene.timeline", "frame_start": 1, "frame_end": 12, "frame_current": 1, "fps": 24},
+        {"op": "collection.create", "name": "Props"},
+        {"op": "collection.create", "name": "Studio"},
+        # Objects & hierarchy
+        {
+            "op": "object.create",
+            "kind": "plane",
+            "name": "Floor",
+            "location": [0, 0, 0],
+            "params": {"size": 12},
+            "collection": "Studio",
+        },
+        {"op": "object.create", "kind": "cube", "name": "HeroCube", "location": [0, 0, 1.0], "collection": "Props"},
+        {
+            "op": "object.create",
+            "kind": "sphere",
+            "name": "Cutter",
+            "location": [0.6, 0, 1.4],
+            "params": {"radius": 0.4},
+            "collection": "Props",
+        },
+        {
+            "op": "object.create",
+            "kind": "text",
+            "name": "TitleText",
+            "location": [0, 2.5, 1.2],
+            "params": {"body": "MW", "extrude": 0.08},
+        },
+        {"op": "object.create", "kind": "empty", "name": "RigRoot", "location": [0, 0, 0]},
+        {"op": "object.parent", "child": "HeroCube", "parent": "RigRoot"},
+        {"op": "object.duplicate", "name": "HeroCube", "new_name": "FallBox", "location": [-2.2, 0, 3.0]},
+        {"op": "object.unparent", "child": "FallBox"},
+        # BMesh modeling, UV & conversion
+        {"op": "mesh.edit", "name": "HeroCube", "action": "bevel", "params": {"offset": 0.08, "segments": 2}},
+        {"op": "mesh.uv_project", "name": "HeroCube", "method": "smart"},
+        {"op": "mesh.convert", "name": "TitleText"},
+        {"op": "object.shade", "name": "HeroCube", "smooth": True},
+        # Modifiers & Geometry Nodes
+        {
+            "op": "modifier.add",
+            "object_name": "HeroCube",
+            "mod_type": "BOOLEAN",
+            "name": "Cut",
+            "props": {"operation": "DIFFERENCE", "object": "Cutter"},
+            "apply": True,
+        },
+        {"op": "object.delete", "names": ["Cutter"]},
+        {"op": "modifier.add", "object_name": "Floor", "mod_type": "SOLIDIFY", "props": {"thickness": 0.05}},
+        {"op": "modifier.geonodes", "object_name": "TitleText", "node_group": "MW_PassThrough"},
+        # Materials & Shader Node Graph
+        {"op": "material.create", "name": "HeroMat", "base_color": "#2A6B6E", "metallic": 0.4, "roughness": 0.35},
+        {"op": "material.assign", "object_name": "HeroCube", "material_name": "HeroMat"},
+        {
+            "op": "material.nodes",
+            "material_name": "FloorProc",
+            "nodes": [
+                {"id": "out", "type": "ShaderNodeOutputMaterial"},
+                {"id": "bsdf", "type": "ShaderNodeBsdfPrincipled", "inputs": {"Roughness": 0.6}},
+                {"id": "noise", "type": "ShaderNodeTexNoise", "inputs": {"Scale": 4.0}},
+                {"id": "ramp", "type": "ShaderNodeValToRGB"},
+            ],
+            "links": [
+                {"from_node": "noise", "from_socket": "Fac", "to_node": "ramp", "to_socket": "Fac"},
+                {"from_node": "ramp", "from_socket": "Color", "to_node": "bsdf", "to_socket": "Base Color"},
+                {"from_node": "bsdf", "from_socket": "BSDF", "to_node": "out", "to_socket": "Surface"},
+            ],
+        },
+        {"op": "material.assign", "object_name": "Floor", "material_name": "FloorProc"},
+        # Lighting (Kelvin) & World
+        {
+            "op": "light.create",
+            "name": "KeyLight",
+            "light_type": "AREA",
+            "location": [3.0, -3.0, 4.0],
+            "aim": "HeroCube",
+            "energy": 350,
+            "kelvin": 4800,
+            "size": 2.0,
+            "collection": "Studio",
+        },
+        {"op": "light.set", "name": "KeyLight", "energy": 420},
+        {"op": "world.set", "color": [0.02, 0.04, 0.05], "strength": 0.8},
+        # Cameras & cinematography moves
+        {
+            "op": "camera.create",
+            "name": "MainCam",
+            "location": [0, -6.0, 2.2],
+            "aim": "HeroCube",
+            "fov_deg": 45.0,
+            "dof": {"enabled": True, "focus_object": "HeroCube", "fstop": 2.8},
+        },
+        {"op": "camera.move", "name": "MainCam", "dolly": 0.8, "truck": 0.4, "pedestal": 0.2, "aim": "HeroCube"},
+        {
+            "op": "camera.move",
+            "name": "MainCam",
+            "orbit_target": "HeroCube",
+            "orbit_azimuth_deg": 20.0,
+            "orbit_elevation_deg": 5.0,
+        },
+        {
+            "op": "camera.create",
+            "name": "TopCam",
+            "location": [0, 0, 8.0],
+            "aim": [0, 0, 0],
+            "cam_type": "ORTHO",
+            "ortho_scale": 8.0,
+            "activate": False,
+        },
+        {"op": "scene.marker", "name": "Shot01", "frame": 1, "camera": "MainCam"},
+        {"op": "scene.marker", "name": "Shot02", "frame": 6, "camera": "TopCam"},
+        # Armature, posing, constraint & Blender 5.x slotted-action keyframes
+        {
+            "op": "armature.create",
+            "name": "TestRig",
+            "bones": [
+                {"name": "Root", "head": [0, 0, 0], "tail": [0, 0, 0.5]},
+                {"name": "Tip", "parent": "Root", "tail": [0, 0, 1.0]},
+            ],
+            "location": [2.2, 0, 0],
+        },
+        {"op": "armature.pose", "armature_name": "TestRig", "bone_name": "Tip", "rotation_deg": [0, 25, 0]},
+        {
+            "op": "constraint.add",
+            "object_name": "TopCam",
+            "constraint_type": "TRACK_TO",
+            "target": "HeroCube",
+            "props": {"track_axis": "TRACK_NEGATIVE_Z", "up_axis": "UP_Y"},
+        },
+        {
+            "op": "keyframe.set",
+            "target": "HeroCube",
+            "data_path": "rotation_deg",
+            "keyframes": [{"frame": 1, "value": [0, 0, 0]}, {"frame": 10, "value": [0, 0, 90]}],
+            "interpolation": "LINEAR",
+        },
+        {
+            "op": "keyframe.set",
+            "target": "MainCam",
+            "data_path": "data.lens",
+            "keyframes": [{"frame": 1, "value": 35.0}, {"frame": 10, "value": 50.0}],
+        },
+        {
+            "op": "keyframe.set",
+            "target": "TestRig",
+            "bone": "Tip",
+            "data_path": "rotation_deg",
+            "keyframes": [{"frame": 1, "value": [0, 0, 0]}, {"frame": 10, "value": [0, 45, 0]}],
+        },
+        # Physics
+        {"op": "physics.rigidbody", "object_name": "Floor", "body_type": "PASSIVE"},
+        {"op": "physics.rigidbody", "object_name": "FallBox", "body_type": "ACTIVE", "mass": 2.0},
+        {"op": "physics.collision", "object_name": "Floor"},
+        {"op": "physics.force_field", "name": "Wind", "field_type": "WIND", "strength": 5.0},
+        {"op": "physics.bake", "frame_start": 1, "frame_end": 10},
+        # Blender 5.x Compositor
+        {
+            "op": "compositor.set",
+            "nodes": [
+                {"id": "rl", "type": "CompositorNodeRLayers"},
+                {"id": "glare", "type": "CompositorNodeGlare"},
+                {"id": "out", "type": "NodeGroupOutput"},
+            ],
+            "links": [
+                {"from_node": "rl", "from_socket": "Image", "to_node": "glare", "to_socket": "Image"},
+                {"from_node": "glare", "from_socket": "Image", "to_node": "out", "to_socket": "Image"},
+            ],
+        },
+        # Rendering (EEVEE, Cycles, Multiview, Animation, Cycles Texture Bake)
+        {
+            "op": "render.still",
+            "output_path": str(still_eevee),
+            "engine": "eevee",
+            "width": 160,
+            "height": 90,
+            "samples": 4,
+            "frame": 1,
+        },
+        {
+            "op": "render.still",
+            "output_path": str(still_cycles),
+            "engine": "cycles",
+            "width": 160,
+            "height": 90,
+            "samples": 4,
+            "denoise": True,
+            "view_transform": "AgX",
+            "exposure": -0.5,
+            "frame": 5,
+        },
+        {
+            "op": "render.multiview",
+            "output_dir": str(multiview_dir),
+            "engine": "workbench",
+            "width": 128,
+            "height": 72,
+            "frame": 1,
+        },
+        {
+            "op": "render.animation",
+            "output_dir": str(anim_dir),
+            "frame_start": 1,
+            "frame_end": 3,
+            "frame_step": 2,
+            "engine": "workbench",
+            "width": 128,
+            "height": 72,
+        },
+        {
+            "op": "render.bake",
+            "object_name": "HeroCube",
+            "output_path": str(bake_png),
+            "bake_type": "DIFFUSE",
+            "width": 128,
+            "height": 128,
+            "samples": 4,
+        },
+        # Multi-format exports
+        {"op": "io.export", "path": str(out_glb), "objects": ["HeroCube"]},
+        {"op": "io.export", "path": str(out_obj), "objects": ["HeroCube"]},
+        {"op": "io.export", "path": str(out_stl), "objects": ["HeroCube"]},
+    ]
+    spec_path = tmp_path / "pipeline.json"
+    spec_path.write_text(json.dumps({"ops": ops}, indent=2), encoding="utf-8")
+
+    code = mw_main(
+        [
+            "scene",
+            "apply",
+            "--spec",
+            str(spec_path),
+            "--out",
+            str(blend_out),
+            "--receipt",
+            str(receipt_json),
+            "--out-dir",
+            str(tmp_path / "logs"),
+        ]
+    )
+    raw_out = capsys.readouterr().out
+    assert code == EXIT_OK, raw_out
+    env = json.loads(raw_out.strip().splitlines()[-1])
+    assert env["status"] == "ok" and env["steps_executed"] == len(ops) + 1
+    assert receipt_json.is_file()
+    for path in (blend_out, still_eevee, still_cycles, bake_png, out_glb, out_obj, out_stl):
+        assert path.is_file() and path.stat().st_size > 0, f"Missing output: {path}"
+    assert len(list(multiview_dir.glob("*.png"))) == 2
+    assert len(list(anim_dir.glob("*.png"))) == 2
+
+
+@pytest.mark.blender
+@requires_blender
+def test_scene_cli_shortcuts_camera_render_convert_and_info(tmp_path, capsys):
+    """Verify high-frequency CLI shortcuts: object, light, camera (create/move/frame/render),
+    render, info, convert and blocked error handling."""
+    b1 = tmp_path / "s1.blend"
+    b2 = tmp_path / "s2.blend"
+    b3 = tmp_path / "s3.blend"
+    b4 = tmp_path / "s4.blend"
+    preview = tmp_path / "cam_preview.png"
+    final_png = tmp_path / "final.png"
+    converted_glb = tmp_path / "cube.glb"
+    converted_obj = tmp_path / "cube.obj"
+
+    assert (
+        mw_main(
+            [
+                "scene",
+                "object",
+                "create",
+                "--kind",
+                "cube",
+                "--name",
+                "Box",
+                "--location",
+                "0",
+                "0",
+                "1",
+                "--out",
+                str(b1),
+            ]
+        )
+        == EXIT_OK
+    )
+    capsys.readouterr()
+
+    assert (
+        mw_main(
+            [
+                "scene",
+                "light",
+                str(b1),
+                "create",
+                "--name",
+                "SunKey",
+                "--type",
+                "SUN",
+                "--kelvin",
+                "5600",
+                "--energy",
+                "3",
+                "--out",
+                str(b2),
+            ]
+        )
+        == EXIT_OK
+    )
+    capsys.readouterr()
+
+    assert (
+        mw_main(
+            [
+                "scene",
+                "camera",
+                str(b2),
+                "--create",
+                "--name",
+                "ShotCam",
+                "--frame",
+                "Box",
+                "--lens",
+                "50",
+                "--out",
+                str(b3),
+            ]
+        )
+        == EXIT_OK
+    )
+    capsys.readouterr()
+
+    assert (
+        mw_main(
+            [
+                "scene",
+                "camera",
+                str(b3),
+                "--name",
+                "ShotCam",
+                "--dolly",
+                "0.5",
+                "--pan",
+                "10",
+                "--aim",
+                "Box",
+                "--out",
+                str(b4),
+                "--render",
+                str(preview),
+                "--engine",
+                "workbench",
+                "--width",
+                "160",
+                "--height",
+                "90",
+            ]
+        )
+        == EXIT_OK
+    )
+    capsys.readouterr()
+    assert b4.is_file() and preview.is_file() and preview.stat().st_size > 0
+
+    assert (
+        mw_main(
+            [
+                "scene",
+                "render",
+                str(b4),
+                "--out",
+                str(final_png),
+                "--engine",
+                "eevee",
+                "--width",
+                "160",
+                "--height",
+                "90",
+                "--samples",
+                "4",
+            ]
+        )
+        == EXIT_OK
+    )
+    capsys.readouterr()
+    assert final_png.is_file() and final_png.stat().st_size > 0
+
+    assert mw_main(["scene", "info", str(b4), "--detailed"]) == EXIT_OK
+    info = json.loads(capsys.readouterr().out)
+    assert info["active_camera"] == "ShotCam"
+    assert any(lt["name"] == "SunKey" for lt in info["lights"])
+    assert any(o["name"] == "Box" and "world_bbox" in o for o in info["objects"])
+
+    # Convert .blend -> .glb -> .obj
+    assert mw_main(["scene", "convert", str(b4), str(converted_glb), "--objects", "Box"]) == EXIT_OK
+    capsys.readouterr()
+    assert converted_glb.is_file() and converted_glb.stat().st_size > 0
+
+    assert mw_main(["scene", "convert", str(converted_glb), str(converted_obj)]) == EXIT_OK
+    capsys.readouterr()
+    assert converted_obj.is_file() and converted_obj.stat().st_size > 0
+
+    # Blocked error on unknown object
+    assert (
+        mw_main(
+            [
+                "scene",
+                "object",
+                str(b4),
+                "transform",
+                "--name",
+                "NoSuchObj",
+                "--location",
+                "1",
+                "2",
+                "3",
+                "--out",
+                str(tmp_path / "nope.blend"),
+            ]
+        )
+        == EXIT_BLOCKED
+    )
+    capsys.readouterr()

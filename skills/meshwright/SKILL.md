@@ -24,7 +24,8 @@ Install: `pip install meshwright` (or `uv tool install meshwright`). Check with 
 | look at bones, clips, weights, morphs, materials | `mw q model.glb <topic>` | writing a pygltflib/numpy script |
 | know what changed between two versions | `mw diff a.glb b.glb` | comparing file hashes or eyeballing renders |
 | change skin weights, add bones, write tracks, zero a morph | `mw edit <op>` or `meshwright.glb.Edit` | importing into Blender and re-exporting |
-| anything that needs Blender (modifiers, booleans, baking, rendering) | `mw blender new` → `check` → `run` | `blender -b --python-expr ...` |
+| anything that needs Blender (camera moves, rendering, modeling, lights, materials, modifiers, anim, physics, IO) | `mw scene <action>` or `mw scene apply --spec ops.json` | writing throwaway `bpy` scripts |
+| custom Blender Python scripts that go beyond the 65 built-in verbs | `mw blender new` → `check` → `run` | `blender -b --python-expr ...` |
 
 Re-exporting through Blender rewrites the whole file (vertex order, accessors,
 materials). If the change can be expressed on the GLB directly, do it with `mw edit`
@@ -90,13 +91,34 @@ with `edit.append(values, "VEC3")`, and declare each JSON path you touch with
   Numbers do not tell you whether a deformation *looks* right; render or ask a human
   for anything visual.
 
-## Blender
+## Declarative Blender scenes (`mw scene`, everything except VSE editing)
+
+65 verified Blender 5.x verbs run inside a single guarded Blender session (scene/collections/append, objects/transforms/aim/hierarchy, BMesh modeling/UV, modifiers/Geometry Nodes, cameras/cinematography moves, lights with Kelvin + world/HDRI/volume, Principled BSDF + arbitrary shader node graphs, armatures/poses/constraints/slotted-action keyframes, rigidbody/cloth/force-field physics, EEVEE/Cycles GPU/Workbench rendering + multiview + animation + texture bake + Blender 5.x compositor, and GLB/FBX/OBJ/STL/PLY/USD/Alembic/BLEND I/O):
+
+```bash
+mw scene verbs [--category camera] [--json]               # inspect all 65 verbs & parameters (no Blender boot)
+mw scene info scene.blend --detailed                      # objects, cameras, lights, materials, timeline, render
+mw scene camera scene.blend --dolly 0.8 --pan 10 --aim Hero --out moved.blend --render preview.png
+mw scene camera scene.blend --orbit-target Hero --orbit-azimuth 30 --orbit-elevation 5 --out orb.blend
+mw scene render scene.blend --out out.png --engine cycles --samples 32 --view-transform AgX --gpu
+mw scene render scene.blend --out views/ --all-cameras --engine eevee
+mw scene object scene.blend create --kind cube --name Box --location 0 0 1 --out out.blend
+mw scene light scene.blend create --name Key --type AREA --kelvin 4800 --energy 300 --aim Box --out out.blend
+mw scene material scene.blend create --name Metal --color '#2A6B6E' --metallic 0.8 --roughness 0.2 --object Box --out out.blend
+mw scene modifier scene.blend add --object Box --type BEVEL --props '{"width":0.05,"segments":3}' --out out.blend
+mw scene animate scene.blend keyframe --target Box --path rotation_deg --keys '[{"frame":1,"value":[0,0,0]},{"frame":24,"value":[0,0,90]}]' --out out.blend
+mw scene convert model.blend model.glb                    # BLEND/GLB/glTF/FBX/OBJ/STL/PLY/USD/Alembic
+mw scene apply [in.blend] --spec ops.json --out out.blend --receipt receipt.json --gpu
+```
+
+## Blender custom scripts (`mw blender`)
 
 ```bash
 mw blender doctor                       # which Blender, which version, usable or not
 mw blender new work/fix_normals.py      # guarded template: import → edit → export with read-back
 mw blender check work/fix_normals.py    # removed 4.x/5.x APIs, ruff, pyright (if installed)
 mw blender run work/fix_normals.py --timeout 300 --out-dir work -- in.glb out.glb result.json
+mw blender run work/inspect.py --blend scene.blend --out-dir work -- --flag   # open an existing .blend first
 ```
 
 - Always write a script file. `--python-expr` is refused.
@@ -110,6 +132,6 @@ mw blender run work/fix_normals.py --timeout 300 --out-dir work -- in.glb out.gl
 - `mw blender usage` lists ad-hoc scripts that were run repeatedly: candidates to turn
   into a reusable function.
 
-Configuration: `MESHWRIGHT_BLENDER` (executable), `MESHWRIGHT_BLENDER_MIN` (default 5.0),
+Configuration: `MESHWRIGHT_BLENDER` (executable; auto-discovers versioned Windows `Blender 5.x` installs too), `MESHWRIGHT_BLENDER_MIN` (default 5.0),
 `MESHWRIGHT_BLENDER_DEPS` (extra wheels for Blender's Python), `MESHWRIGHT_GPU_LOCK`
-(serialize GPU-heavy runs with `--gpu`).
+(serialize GPU-heavy runs across processes with `--gpu` on POSIX and Windows).

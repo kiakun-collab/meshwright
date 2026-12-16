@@ -9,12 +9,13 @@ from pathlib import Path
 from meshwright import __version__
 from meshwright.result import EXIT_BLOCKED, EXIT_OK
 
-DESCRIPTION = """Guarded, receipted 3D asset edits for AI agents.
+DESCRIPTION = """Guarded, receipted 3D asset edits and full Blender 5.x scene automation for AI agents.
 
   mw q MODEL.glb [TOPIC]        read-only query (bones, tracks, weights, morphs, ...)
   mw diff A.glb B.glb           what changed between two GLBs, channel by channel
   mw inspect MODEL.glb          one-shot health summary (influences, VRAM, tangents)
   mw edit OPERATION ...         change one channel; writes model.glb + receipt.json
+  mw scene ACTION ...           declarative Blender 5.x grammar (camera, render, objects, lights, materials, ...)
   mw blender run|check|new ...  run Blender headless through one guarded entry point
 
 Exit codes: 0 ok/warn, 1 error, 2 blocked (fix the input), 3 nothing to do, 124 timeout.
@@ -56,7 +57,7 @@ def _inspect(args):
 
 
 def build_parser():
-    from meshwright.cli import blender, edit, q
+    from meshwright.cli import blender, edit, q, scene
 
     parser = argparse.ArgumentParser(prog="mw", description=DESCRIPTION,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -67,6 +68,12 @@ def build_parser():
         ("diff", "compare two GLBs channel by channel", _diff_arguments, _diff),
         ("inspect", "summarize a GLB", _inspect_arguments, _inspect),
         ("edit", "guarded GLB edits with receipts", edit.add_arguments, edit.main),
+        (
+            "scene",
+            "declarative Blender 5.x scene grammar (camera, render, objects, lights, materials, anim, physics, IO)",
+            scene.add_arguments,
+            scene.main,
+        ),
         ("blender", "headless Blender: run, check, new, usage, doctor", blender.add_arguments, blender.main),
     ):
         p = sub.add_parser(name, help=help_text)
