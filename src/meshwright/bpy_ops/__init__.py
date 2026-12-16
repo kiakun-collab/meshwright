@@ -86,6 +86,12 @@ from meshwright.bpy_ops.physics import (
     add_rigidbody,
     bake_physics,
 )
+from meshwright.bpy_ops.presets import (
+    camera_rig,
+    light_rig,
+    material_preset,
+    object_scatter,
+)
 from meshwright.bpy_ops.render_preview import (
     configure_eevee,
     render_preview,
@@ -178,6 +184,7 @@ __all__ = [
     "bind_armature",
     "build_node_tree",
     "build_shader_graph",
+    "camera_rig",
     "clear_custom_normals",
     "collection_create",
     "collection_link",
@@ -210,14 +217,17 @@ __all__ = [
     "import_glb",
     "join_meshes",
     "kelvin_to_rgb",
+    "light_rig",
     "list_fcurves",
     "list_shape_keys",
     "look_at",
     "look_sheet",
     "look_turntable",
+    "material_preset",
     "move_camera",
     "normalize_and_limit",
     "normalize_triangles",
+    "object_scatter",
     "parent_object",
     "parse_script_args",
     "pose_bone",

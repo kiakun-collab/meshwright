@@ -91,18 +91,22 @@ with `edit.append(values, "VEC3")`, and declare each JSON path you touch with
   Numbers do not tell you whether a deformation *looks* right; render or ask a human
   for anything visual.
 
-## Declarative Blender scenes (`mw scene`, everything except VSE editing)
+## Declarative Blender scenes (`mw scene` & `mw mcp`, everything except VSE editing)
 
-76 verified Blender 5.x verbs run on a warm persistent headless Blender daemon (auto-started by default; auto-exits when idle): scene/collections/append, objects/transforms/aim/hierarchy, relational spatial placement & BVH clash/clearance/visibility checks, non-destructive `look.at`/`look.sheet`/`look.turntable` contact sheets, instant named checkpoints/rollback + `.blend` structural diff, BMesh modeling/UV, modifiers/Geometry Nodes, cameras/cinematography moves, lights with Kelvin + world/HDRI/volume, Principled BSDF + shader node graphs, armatures/poses/constraints/slotted-action keyframes, physics, EEVEE/Cycles GPU/Workbench rendering + Blender 5.x compositor, and multi-format I/O:
+80 verified Blender 5.x verbs run on a warm persistent headless Blender daemon (auto-started by default; auto-exits when idle): scene/collections/append, objects/transforms/aim/hierarchy, relational spatial placement & BVH clash/clearance/visibility checks, non-destructive `look.at`/`look.sheet`/`look.turntable` contact sheets, **one-step film/studio macros** (`light.rig`, `camera.rig`, `material.preset`, `object.scatter`), instant named checkpoints/rollback + `.blend` structural diff, BMesh modeling/UV, modifiers/Geometry Nodes, cameras/cinematography moves, lights with Kelvin + world/HDRI/volume, Principled BSDF + shader node graphs, armatures/poses/constraints/slotted-action keyframes, physics, EEVEE/Cycles GPU/Workbench rendering + Blender 5.x compositor, and multi-format I/O:
 
 ```bash
-mw scene verbs [--category spatial] [--json]              # inspect all 76 verbs & parameters (no Blender boot)
+mw scene verbs [--category preset] [--json]               # inspect all 80 verbs & parameters (no Blender boot)
 mw scene info scene.blend --detailed                      # objects, cameras, lights, materials, timeline, render
 mw scene place scene.blend --name Cup --on-top-of Table --align center --out out.blend
 mw scene check scene.blend clash --objects Props --against Table
 mw scene check scene.blend visibility --objects Hero --camera MainCam
 mw scene look scene.blend --target Hero --sheet --mode clay --out sheet.png
 mw scene look scene.blend --target Hero --turntable 6 --out turn.png
+mw scene preset scene.blend light --preset top_chiaroscuro --target Hero --out out.blend
+mw scene preset scene.blend camera --preset orbit_shot --target Hero --start 1 --end 48 --out out.blend
+mw scene preset scene.blend material --preset brushed_metal --object Hero --out out.blend
+mw scene preset scene.blend scatter --preset stack --source Chip --count 10 --out out.blend
 mw scene camera scene.blend --dolly 0.8 --pan 10 --aim Hero --out moved.blend --render preview.png
 mw scene render scene.blend --out out.png --engine cycles --samples 32 --view-transform AgX --gpu
 mw scene diff before.blend after.blend --out diff.json
@@ -111,6 +115,8 @@ mw scene apply [in.blend] --spec ops.json --out out.blend --receipt receipt.json
 mw scene daemon start --blend scene.blend                 # persistent warm headless worker (auto-started by default; auto-exits when idle)
 mw scene checkpoint v1 && mw scene camera - --dolly 0.5 && mw scene rollback v1   # '-' edits in RAM (~2-15ms RPC)
 mw scene save out.blend                                   # save the warm worker's in-memory scene to disk (pass --no-daemon for isolated runs)
+mw mcp --blend scene.blend                                # ultra-thin stdio MCP server (9 tools / 80 verbs, 3-15 ms/call, zero dependencies)
+mw scene repl --blend scene.blend                         # streaming JSONL pipe directly to the warm daemon
 ```
 
 ## Blender custom scripts (`mw blender`)

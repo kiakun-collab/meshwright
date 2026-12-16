@@ -15,7 +15,8 @@ DESCRIPTION = """Guarded, receipted 3D asset edits and full Blender 5.x scene au
   mw diff A.glb B.glb           what changed between two GLBs, channel by channel
   mw inspect MODEL.glb          one-shot health summary (influences, VRAM, tangents)
   mw edit OPERATION ...         change one channel; writes model.glb + receipt.json
-  mw scene ACTION ...           declarative Blender 5.x grammar (camera, render, objects, lights, materials, ...)
+  mw scene ACTION ...           declarative Blender 5.x grammar (80 verbs: spatial, look, presets, camera, render, ...)
+  mw mcp [--blend FILE]         ultra-thin stdio MCP server (3-15ms RPC directly on the warm headless Blender daemon)
   mw blender run|check|new ...  run Blender headless through one guarded entry point
 
 Exit codes: 0 ok/warn, 1 error, 2 blocked (fix the input), 3 nothing to do, 124 timeout.
@@ -37,8 +38,15 @@ def _diff(args):
     report = compare(args.before, args.after)
     if args.out:
         write(args.out, report)
-        print(json.dumps({"out": str(args.out), "changed_channels": report["changed_channels"],
-                          "counts": {k: v for k, v in report["counts"].items() if v}}))
+        print(
+            json.dumps(
+                {
+                    "out": str(args.out),
+                    "changed_channels": report["changed_channels"],
+                    "counts": {k: v for k, v in report["counts"].items() if v},
+                }
+            )
+        )
     else:
         print(json.dumps(envelope(report, diff=True), ensure_ascii=False, separators=(",", ":")))
     return EXIT_OK
@@ -57,10 +65,11 @@ def _inspect(args):
 
 
 def build_parser():
-    from meshwright.cli import blender, edit, q, scene
+    from meshwright.cli import blender, edit, mcp_server, q, scene
 
-    parser = argparse.ArgumentParser(prog="mw", description=DESCRIPTION,
-                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser = argparse.ArgumentParser(
+        prog="mw", description=DESCRIPTION, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
     parser.add_argument("--version", action="version", version=f"meshwright {__version__}")
     sub = parser.add_subparsers(dest="command", required=True, metavar="COMMAND")
     for name, help_text, add, handler in (
@@ -70,9 +79,15 @@ def build_parser():
         ("edit", "guarded GLB edits with receipts", edit.add_arguments, edit.main),
         (
             "scene",
-            "declarative Blender 5.x scene grammar (camera, render, objects, lights, materials, anim, physics, IO)",
+            "declarative Blender 5.x scene grammar (80 verbs: spatial, look, presets, camera, render, anim, IO)",
             scene.add_arguments,
             scene.main,
+        ),
+        (
+            "mcp",
+            "ultra-thin stdio MCP server backed by the warm headless Blender daemon (3-15 ms/call)",
+            mcp_server.add_arguments,
+            mcp_server.main,
         ),
         ("blender", "headless Blender: run, check, new, usage, doctor", blender.add_arguments, blender.main),
     ):
@@ -90,7 +105,7 @@ def main(argv=None):
     passthrough = []
     if "--" in argv:
         cut = argv.index("--")
-        argv, passthrough = argv[:cut], argv[cut + 1:]
+        argv, passthrough = argv[:cut], argv[cut + 1 :]
     args = build_parser().parse_args(argv)
     if passthrough:
         if getattr(args, "action", None) != "run":

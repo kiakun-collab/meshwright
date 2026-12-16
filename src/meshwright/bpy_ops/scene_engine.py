@@ -27,6 +27,7 @@ from meshwright.bpy_ops import (
     normals,
     objects,
     physics,
+    presets,
     rendering,
     rig_anim,
     scene_ops,
@@ -235,6 +236,27 @@ VERBS: dict[str, tuple[str, Callable[..., Any], str]] = {
         "session",
         scene_ops.session_checkpoints,
         "List active named checkpoints in the current session",
+    ),
+    # High-level film & studio macros
+    "light.rig": (
+        "preset",
+        presets.light_rig,
+        "One-step studio/film lighting rig (three_point, top_chiaroscuro, rim_silhouette, softbox_studio, ...)",
+    ),
+    "camera.rig": (
+        "preset",
+        presets.camera_rig,
+        "One-step animated camera rig (dolly_shot, orbit_shot, pan_sweep, ots_pair, follow_path)",
+    ),
+    "material.preset": (
+        "preset",
+        presets.material_preset,
+        "One-step procedural PBR material (concrete, brushed_metal, dark_basalt, frosted_glass, ...)",
+    ),
+    "object.scatter": (
+        "preset",
+        presets.object_scatter,
+        "Array or scatter object duplicates (grid, stack, circle, curve, surface)",
     ),
 }
 

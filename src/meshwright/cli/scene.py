@@ -725,6 +725,51 @@ VERB_CATALOG: tuple[dict[str, Any], ...] = (
         "required": [],
         "optional": [],
     },
+    # High-level film & studio macros
+    {
+        "op": "light.rig",
+        "category": "preset",
+        "summary": "One-step studio/film lighting rig (three_point, top_chiaroscuro, rim_silhouette, ...)",
+        "required": [],
+        "optional": ["preset", "target", "intensity", "kelvin", "collection", "clear_existing"],
+    },
+    {
+        "op": "camera.rig",
+        "category": "preset",
+        "summary": "One-step animated camera rig (dolly_shot, orbit_shot, pan_sweep, ots_pair, follow_path)",
+        "required": ["preset", "target"],
+        "optional": ["name", "frame_start", "frame_end", "lens", "distance", "elevation_deg", "activate", "params"],
+    },
+    {
+        "op": "material.preset",
+        "category": "preset",
+        "summary": "One-step procedural PBR material (concrete, brushed_metal, dark_basalt, frosted_glass, ...)",
+        "required": ["preset"],
+        "optional": ["name", "object_name", "color", "scale", "roughness", "emission_strength"],
+    },
+    {
+        "op": "object.scatter",
+        "category": "preset",
+        "summary": "Array or scatter object duplicates (grid, stack, circle, curve, surface)",
+        "required": ["source"],
+        "optional": [
+            "mode",
+            "count",
+            "prefix",
+            "linked",
+            "collection",
+            "center",
+            "spacing",
+            "radius",
+            "height_step",
+            "curve_object",
+            "on_surface",
+            "seed",
+            "align_to_center",
+            "random_rotation_z",
+            "random_scale",
+        ],
+    },
 )
 
 
@@ -1163,6 +1208,40 @@ def add_arguments(parser) -> None:
     df.add_argument("--detailed", action="store_true", help="include world bounding boxes in comparison")
     df.add_argument("--out", type=Path, help="write full diff JSON to this path")
     _add_runner_flags(df)
+
+    # 19. preset (one-step high-level film & studio macros)
+    pr = sub.add_parser(
+        "preset", help="high-level macros: light rig, camera rig, procedural material preset, object scatter"
+    )
+    pr.add_argument("blend", nargs="?", type=Path, help=".blend file or '-' for live session")
+    pr.add_argument("kind", choices=("light", "camera", "material", "scatter"))
+    pr.add_argument(
+        "--preset",
+        dest="preset_name",
+        help="preset name (e.g. three_point, top_chiaroscuro, orbit_shot, concrete, grid)",
+    )
+    pr.add_argument("--target", nargs="+", help="target object(s) or 'x,y,z'")
+    pr.add_argument("--source", help="source object name for scatter")
+    pr.add_argument("--object", dest="object_name", help="object to assign material preset to")
+    pr.add_argument("--name", help="name for created camera or material")
+    pr.add_argument("--color", help="#RRGGBB or r,g,b override")
+    pr.add_argument("--kelvin", type=float)
+    pr.add_argument("--intensity", type=float, default=1.0)
+    pr.add_argument("--lens", type=float, default=50.0)
+    pr.add_argument("--start", type=int, default=1)
+    pr.add_argument("--end", type=int, default=48)
+    pr.add_argument("--count", type=int, default=4)
+    pr.add_argument("--radius", type=float, default=2.0)
+    pr.add_argument("--spacing", type=float, default=1.5)
+    pr.add_argument("--params", help="extra JSON dict of preset options")
+    pr.add_argument("--out", type=Path, help="save modified .blend (optional with --session / '-')")
+    _add_runner_flags(pr)
+
+    # 20. repl (streaming JSONL pipe directly to warm daemon, zero per-call Python spawn)
+    rp = sub.add_parser("repl", help="stream JSONL op requests on stdin -> stdout against the warm headless daemon")
+    rp.add_argument("--blend", type=Path, help="preload this .blend into memory on startup")
+    rp.add_argument("--blender", type=Path, help="Blender executable")
+    rp.add_argument("--idle-timeout", type=float, default=DEFAULT_IDLE_TIMEOUT)
 
 
 def _cmd_verbs(args) -> int:
@@ -1989,6 +2068,118 @@ def _cmd_diff(args) -> int:
     return EXIT_OK
 
 
+def _cmd_preset(args) -> int:
+    in_session = args.session or args.blend is None or str(args.blend) == "-"
+    if args.out is None and not in_session:
+        raise CheckError("MISSING_OUT", "--out is required unless using --session or '-'", "blocked")
+    extra = _parse_json_arg(args.params, "--params") or {}
+    target: Any = None
+    if args.target:
+        target = _parse_target(args.target[0]) if len(args.target) == 1 else list(args.target)
+
+    if args.kind == "light":
+        step: dict[str, Any] = {
+            "op": "light.rig",
+            "preset": args.preset_name or "three_point",
+            "intensity": args.intensity,
+            **extra,
+        }
+        if target is not None:
+            step["target"] = target
+        if args.kelvin is not None:
+            step["kelvin"] = args.kelvin
+    elif args.kind == "camera":
+        if not args.preset_name or target is None:
+            raise CheckError("MISSING_ARGS", "--preset and --target are required for camera preset", "blocked")
+        step = {
+            "op": "camera.rig",
+            "preset": args.preset_name,
+            "target": target,
+            "frame_start": args.start,
+            "frame_end": args.end,
+            "lens": args.lens,
+            "params": extra,
+        }
+        if args.name:
+            step["name"] = args.name
+    elif args.kind == "material":
+        if not args.preset_name:
+            raise CheckError("MISSING_PRESET", "--preset is required for material preset", "blocked")
+        step = {"op": "material.preset", "preset": args.preset_name, **extra}
+        if args.name:
+            step["name"] = args.name
+        if args.object_name:
+            step["object_name"] = args.object_name
+        if args.color:
+            step["color"] = _parse_color(args.color)
+    else:  # scatter
+        if not args.source:
+            raise CheckError("MISSING_SOURCE", "--source is required for scatter", "blocked")
+        step = {
+            "op": "object.scatter",
+            "source": args.source,
+            "mode": args.preset_name or "grid",
+            "count": args.count,
+            "radius": args.radius,
+            "spacing": args.spacing,
+            **extra,
+        }
+
+    code, env = _execute_ops(
+        [step],
+        blend_file=args.blend,
+        session=in_session,
+        save_out=args.out,
+        blender_bin=args.blender,
+        timeout=args.timeout,
+        use_gpu=args.gpu,
+        out_dir=args.out_dir,
+        no_daemon=args.no_daemon,
+    )
+    print(json.dumps(env, ensure_ascii=False, separators=(",", ":")))
+    return code
+
+
+def _cmd_repl(args) -> int:
+    start_daemon(blender_bin=args.blender, idle_timeout=args.idle_timeout, blend_file=args.blend)
+    for raw_line in sys.stdin:
+        line = raw_line.strip()
+        if not line:
+            continue
+        try:
+            req = json.loads(line)
+        except ValueError as exc:
+            print(json.dumps({"status": "blocked", "code": "INVALID_JSON", "error": str(exc)}), flush=True)
+            continue
+        if isinstance(req, list):
+            ops, bf, in_session, save_out, use_gpu = req, None, True, None, False
+        elif isinstance(req, dict) and "op" in req:
+            ops, bf, in_session, save_out, use_gpu = [req], None, True, None, False
+        elif isinstance(req, dict):
+            ops = req.get("ops") or []
+            bf = req.get("blend_file")
+            in_session = bool(req.get("session", bf is None))
+            save_out = req.get("save_out")
+            use_gpu = bool(req.get("use_gpu", False))
+        else:
+            print(
+                json.dumps({"status": "blocked", "code": "INVALID_SPEC", "error": "Expected JSON object or list"}),
+                flush=True,
+            )
+            continue
+        _, env = exec_via_daemon(
+            ops,
+            blend_file=bf,
+            session=in_session,
+            save_out=save_out,
+            use_gpu=use_gpu,
+            blender_bin=args.blender,
+            idle_timeout=args.idle_timeout,
+        )
+        print(json.dumps(env, ensure_ascii=False, separators=(",", ":")), flush=True)
+    return EXIT_OK
+
+
 def main(args) -> int:
     dispatch = {
         "verbs": _cmd_verbs,
@@ -2010,6 +2201,8 @@ def main(args) -> int:
         "checkpoint": _cmd_checkpoint,
         "rollback": _cmd_rollback,
         "diff": _cmd_diff,
+        "preset": _cmd_preset,
+        "repl": _cmd_repl,
     }
     try:
         return dispatch[args.action](args)

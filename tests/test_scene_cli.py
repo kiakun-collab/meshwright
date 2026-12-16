@@ -835,3 +835,310 @@ def test_checkpoint_rollback_and_blend_diff(tmp_path, capsys):
     assert "Anchor" in obj_names and "TempSphere" not in obj_names
     cam_lens = next(c["lens"] for c in restored["cameras"] if c["name"] == "MainCam")
     assert abs(cam_lens - 50.0) < 1e-3
+
+
+def test_mcp_protocol_handshake_and_glb_query():
+    """Verify MCP JSON-RPC 2.0 handshake, tools/list, Content-Length framing, scene_verbs and glb_query."""
+    import io
+
+    from meshwright.cli import mcp_server
+
+    humanoid = Path(__file__).resolve().parent / "data" / "humanoid.glb"
+    init = mcp_server.handle_jsonrpc(
+        {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}}
+    )
+    assert init is not None and init["result"]["serverInfo"]["name"] == "meshwright"
+    assert mcp_server.handle_jsonrpc({"jsonrpc": "2.0", "method": "notifications/initialized"}) is None
+    assert mcp_server.handle_jsonrpc({"jsonrpc": "2.0", "id": 2, "method": "ping"}) == {
+        "jsonrpc": "2.0",
+        "id": 2,
+        "result": {},
+    }
+
+    listed = mcp_server.handle_jsonrpc({"jsonrpc": "2.0", "id": 3, "method": "tools/list"})
+    tool_names = [t["name"] for t in listed["result"]["tools"]]
+    assert len(tool_names) == 9 and "scene_apply" in tool_names and "glb_query" in tool_names
+
+    verbs_resp = mcp_server.handle_jsonrpc(
+        {
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {"name": "scene_verbs", "arguments": {"category": "preset"}},
+        }
+    )
+    assert verbs_resp["result"]["isError"] is False
+    verbs_data = json.loads(verbs_resp["result"]["content"][0]["text"])
+    assert [v["op"] for v in verbs_data["verbs"]] == ["light.rig", "camera.rig", "material.preset", "object.scatter"]
+
+    glb_resp = mcp_server.handle_jsonrpc(
+        {
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {"name": "glb_query", "arguments": {"path": str(humanoid), "topic": "morphs"}},
+        }
+    )
+    assert glb_resp["result"]["isError"] is False
+    assert json.loads(glb_resp["result"]["content"][0]["text"])[0]["name"] == "smile"
+
+    # Verify both newline-delimited and Content-Length framing round-trips.
+    buf = io.BytesIO()
+    mcp_server._write_message(buf, {"jsonrpc": "2.0", "id": 9, "method": "ping"}, framed=True)
+    buf.seek(0)
+    msg, framed = mcp_server._read_message(buf)
+    assert framed is True and msg["id"] == 9
+
+
+@pytest.mark.blender
+@requires_blender
+def test_tier2_presets_light_camera_material_scatter(tmp_path, capsys):
+    """Exercise all high-level film/studio macros in live Blender 5.3 (light, camera, material, scatter)."""
+    preview = tmp_path / "preset_studio.png"
+    ops = [
+        {"op": "scene.new"},
+        {"op": "object.create", "kind": "plane", "name": "Floor", "location": [0, 0, 0], "params": {"size": 10}},
+        {"op": "object.create", "kind": "cube", "name": "Table", "location": [0, 0, 0.4], "scale": [1.5, 0.8, 0.4]},
+        {
+            "op": "object.create",
+            "kind": "cylinder",
+            "name": "Chip",
+            "location": [0, 0, 0.82],
+            "scale": [0.05, 0.05, 0.01],
+        },
+        {"op": "object.create", "kind": "cube", "name": "ActorA", "location": [-1.2, 0, 1.0], "scale": [0.2, 0.2, 0.5]},
+        {"op": "object.create", "kind": "cube", "name": "ActorB", "location": [1.2, 0, 1.0], "scale": [0.2, 0.2, 0.5]},
+        {
+            "op": "object.create",
+            "kind": "curve_path",
+            "name": "Rail",
+            "location": [0, -3, 1.5],
+            "params": {"points": [[-2, 0, 0], [0, 0.5, 0], [2, 0, 0]]},
+        },
+        # All 10 material.preset styles
+        {"op": "material.preset", "preset": "concrete", "object_name": "Floor"},
+        {"op": "material.preset", "preset": "dark_basalt", "object_name": "Table"},
+        {"op": "material.preset", "preset": "crimson_chip", "object_name": "Chip"},
+        {"op": "material.preset", "preset": "brushed_metal"},
+        {"op": "material.preset", "preset": "frosted_glass"},
+        {"op": "material.preset", "preset": "matte_paint"},
+        {"op": "material.preset", "preset": "emissive_strip"},
+        {"op": "material.preset", "preset": "chrome"},
+        {"op": "material.preset", "preset": "ceramic"},
+        {"op": "material.preset", "preset": "wood"},
+        # All 5 object.scatter modes
+        {"op": "object.scatter", "source": "Chip", "mode": "stack", "count": 10, "prefix": "ChipStack"},
+        {
+            "op": "object.scatter",
+            "source": "Chip",
+            "mode": "grid",
+            "count": [2, 2],
+            "spacing": 0.4,
+            "prefix": "GridChip",
+        },
+        {
+            "op": "object.scatter",
+            "source": "Chip",
+            "mode": "circle",
+            "count": 4,
+            "radius": 1.8,
+            "align_to_center": True,
+            "prefix": "RingChip",
+        },
+        {
+            "op": "object.scatter",
+            "source": "Chip",
+            "mode": "curve",
+            "count": 3,
+            "curve_object": "Rail",
+            "prefix": "CurveChip",
+        },
+        {
+            "op": "object.scatter",
+            "source": "Chip",
+            "mode": "surface",
+            "count": 4,
+            "on_surface": "Table",
+            "random_rotation_z": True,
+            "random_scale": [0.9, 1.1],
+            "prefix": "SurfChip",
+        },
+        # All 5 light.rig presets
+        {"op": "light.rig", "preset": "three_point", "target": "Table", "clear_existing": True},
+        {"op": "light.rig", "preset": "rim_silhouette", "target": "Table", "clear_existing": True},
+        {"op": "light.rig", "preset": "softbox_studio", "target": "Table", "clear_existing": True},
+        {"op": "light.rig", "preset": "daylight_sun", "target": "Table", "clear_existing": True},
+        {"op": "light.rig", "preset": "top_chiaroscuro", "target": "Table", "clear_existing": True},
+        # All 5 camera.rig presets
+        {
+            "op": "camera.rig",
+            "preset": "dolly_shot",
+            "target": "Table",
+            "name": "DollyCam",
+            "frame_start": 1,
+            "frame_end": 24,
+        },
+        {
+            "op": "camera.rig",
+            "preset": "orbit_shot",
+            "target": "Table",
+            "name": "OrbitCam",
+            "frame_start": 1,
+            "frame_end": 24,
+            "activate": False,
+        },
+        {
+            "op": "camera.rig",
+            "preset": "pan_sweep",
+            "target": "Table",
+            "name": "PanCam",
+            "frame_start": 1,
+            "frame_end": 24,
+            "activate": False,
+        },
+        {
+            "op": "camera.rig",
+            "preset": "ots_pair",
+            "target": ["ActorA", "ActorB"],
+            "name": "OTS",
+            "frame_start": 1,
+            "frame_end": 24,
+            "activate": False,
+        },
+        {
+            "op": "camera.rig",
+            "preset": "follow_path",
+            "target": "Table",
+            "name": "PathCam",
+            "frame_start": 1,
+            "frame_end": 24,
+            "activate": False,
+        },
+        # Render a quick preview of the final studio scene
+        {
+            "op": "look.sheet",
+            "cameras": ["DollyCam", "OTS_A_to_B", "OTS_B_to_A", "OrbitCam"],
+            "output_path": str(preview),
+            "mode": "material",
+            "tile_width": 200,
+            "tile_height": 120,
+        },
+    ]
+    spec = tmp_path / "presets.json"
+    spec.write_text(json.dumps({"ops": ops}), encoding="utf-8")
+    assert mw_main(["scene", "apply", "--spec", str(spec)]) == EXIT_OK
+    env = json.loads(capsys.readouterr().out)
+    assert env["status"] == "ok" and env["steps_executed"] == len(ops)
+    assert preview.is_file() and preview.stat().st_size > 0
+
+
+@pytest.mark.blender
+@requires_blender
+def test_mcp_stdio_live_blender_and_repl(tmp_path):
+    """Spawn real ``mw mcp`` and ``mw scene repl`` stdio subprocesses against live Blender 5.3."""
+    import os
+    import subprocess
+    import sys
+
+    env = {**os.environ, "MESHWRIGHT_DAEMON_STATE": str(tmp_path / "mcp_daemon.json")}
+    look_png = tmp_path / "mcp_look.png"
+
+    # 1. Test `mw mcp --stop-on-exit` over real stdin/stdout JSON-RPC 2.0
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "meshwright", "mcp", "--stop-on-exit", "--idle-timeout", "60"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=env,
+    )
+    assert proc.stdin and proc.stdout
+
+    def send(req: dict) -> dict:
+        proc.stdin.write((json.dumps(req) + "\n").encode("utf-8"))
+        proc.stdin.flush()
+        line = proc.stdout.readline().decode("utf-8")
+        return json.loads(line)
+
+    try:
+        r_init = send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+        assert r_init["result"]["serverInfo"]["name"] == "meshwright"
+        r_apply = send(
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "scene_apply",
+                    "arguments": {
+                        "ops": [
+                            {"op": "scene.new"},
+                            {"op": "object.create", "kind": "cube", "name": "McpCube", "location": [0, 0, 1]},
+                            {"op": "material.preset", "preset": "dark_basalt", "object_name": "McpCube"},
+                            {"op": "light.rig", "preset": "top_chiaroscuro", "target": "McpCube"},
+                            {"op": "camera.create", "name": "McpCam", "location": [0, -4, 1.5], "aim": "McpCube"},
+                        ]
+                    },
+                },
+            }
+        )
+        assert r_apply["result"]["isError"] is False
+
+        r_cam = send(
+            {
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {"name": "scene_camera", "arguments": {"dolly": 0.4, "pan_deg": 12}},
+            }
+        )
+        assert r_cam["result"]["isError"] is False
+
+        r_look = send(
+            {
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "scene_look",
+                    "arguments": {
+                        "kind": "at",
+                        "target": "McpCube",
+                        "output_path": str(look_png),
+                        "width": 160,
+                        "height": 90,
+                    },
+                },
+            }
+        )
+        assert r_look["result"]["isError"] is False
+        assert look_png.is_file() and look_png.stat().st_size > 0
+    finally:
+        proc.stdin.close()
+        proc.wait(timeout=15)
+    assert proc.returncode == 0
+
+    # 2. Test `mw scene repl` streaming JSONL pipe
+    repl_env = {**os.environ, "MESHWRIGHT_DAEMON_STATE": str(tmp_path / "repl_daemon.json")}
+    repl_in = (
+        json.dumps({"op": "scene.new"})
+        + "\n"
+        + json.dumps({"op": "object.create", "kind": "cube", "name": "ReplBox"})
+        + "\n"
+        + json.dumps({"op": "scene.info"})
+        + "\n"
+    )
+    p_repl = subprocess.run(
+        [sys.executable, "-m", "meshwright", "scene", "repl", "--idle-timeout", "30"],
+        input=repl_in,
+        capture_output=True,
+        text=True,
+        env=repl_env,
+        timeout=30,
+    )
+    assert p_repl.returncode == 0, p_repl.stderr
+    lines = [json.loads(ln) for ln in p_repl.stdout.strip().splitlines()]
+    assert len(lines) == 3 and all(ln["status"] == "ok" for ln in lines)
+    assert any(o["name"] == "ReplBox" for o in lines[2]["steps"][0]["result"]["objects"])
+    from meshwright.blender.daemon import stop_daemon
+
+    stop_daemon(tmp_path / "repl_daemon.json")
