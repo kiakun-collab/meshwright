@@ -109,6 +109,9 @@ mw scene modifier scene.blend add --object Box --type BEVEL --props '{"width":0.
 mw scene animate scene.blend keyframe --target Box --path rotation_deg --keys '[{"frame":1,"value":[0,0,0]},{"frame":24,"value":[0,0,90]}]' --out out.blend
 mw scene convert model.blend model.glb                    # BLEND/GLB/glTF/FBX/OBJ/STL/PLY/USD/Alembic
 mw scene apply [in.blend] --spec ops.json --out out.blend --receipt receipt.json --gpu
+mw scene daemon start --blend scene.blend                 # persistent warm headless worker (auto-started by default; auto-exits when idle)
+mw scene camera - --dolly 0.5 --pan 10                    # '-' / --session edits the in-memory scene directly (~2-15ms RPC, no reload)
+mw scene save out.blend                                   # save the warm worker's in-memory scene to disk (pass --no-daemon for isolated runs)
 ```
 
 ## Blender custom scripts (`mw blender`)

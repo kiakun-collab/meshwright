@@ -8,11 +8,19 @@ Blender 5.x session via ``meshwright.blender.runner.run_script`` (excluding VSE 
 from __future__ import annotations
 
 import json
+import os
 import sys
 import tempfile
 from pathlib import Path
 from typing import Any
 
+from meshwright.blender.daemon import (
+    DEFAULT_IDLE_TIMEOUT,
+    daemon_status,
+    exec_via_daemon,
+    start_daemon,
+    stop_daemon,
+)
 from meshwright.blender.runner import run_script
 from meshwright.errors import CheckError
 from meshwright.result import EXIT_BLOCKED, EXIT_OK
@@ -619,7 +627,11 @@ def _add_runner_flags(parser) -> None:
     parser.add_argument("--blender", type=Path, help="Blender executable (else MESHWRIGHT_BLENDER, PATH, auto-detect)")
     parser.add_argument("--timeout", type=float, default=600.0, help="seconds (default 600)")
     parser.add_argument("--gpu", action="store_true", help="hold the shared GPU lock while running")
-    parser.add_argument("--out-dir", type=Path, help="directory for Blender execution log")
+    parser.add_argument("--out-dir", type=Path, help="directory for Blender execution log (one-shot mode)")
+    parser.add_argument("--session", action="store_true", help="run on the warm daemon's in-memory scene (no reload)")
+    parser.add_argument(
+        "--no-daemon", action="store_true", help="spawn a fresh one-shot Blender instead of reusing the warm daemon"
+    )
 
 
 def _parse_target(raw: str | None) -> list[float] | str | None:
@@ -654,21 +666,67 @@ def _parse_json_arg(raw: str | None, label: str) -> Any:
         raise CheckError("INVALID_JSON", f"{label}: invalid JSON ({exc})", "blocked") from exc
 
 
+def _resolve_blend_and_session(blend_arg: Path | None, session_flag: bool) -> tuple[Path | None, bool]:
+    if blend_arg is not None and str(blend_arg) == "-":
+        return None, True
+    return blend_arg, bool(session_flag)
+
+
 def _execute_ops(
     ops: list[dict[str, Any]],
     *,
     blend_file: Path | None = None,
+    session: bool = False,
     save_out: Path | None = None,
     pack_resources: bool = False,
+    compress: bool = False,
     receipt_path: Path | None = None,
     blender_bin: Path | None = None,
     timeout: float = 600.0,
     use_gpu: bool = False,
     out_dir: Path | None = None,
+    no_daemon: bool = False,
 ) -> tuple[int, dict[str, Any]]:
+    blend_file, session = _resolve_blend_and_session(blend_file, session)
+    use_daemon = not no_daemon and os.environ.get("MESHWRIGHT_NO_DAEMON", "").strip() not in ("1", "true", "yes")
+    if session and not use_daemon:
+        raise CheckError(
+            "SESSION_REQUIRES_DAEMON", "--session / '-' requires the warm daemon (omit --no-daemon)", "blocked"
+        )
+
+    if use_daemon:
+        code, envelope = exec_via_daemon(
+            ops,
+            blend_file=blend_file,
+            session=session,
+            save_out=save_out,
+            pack_resources=pack_resources,
+            compress=compress,
+            timeout=timeout,
+            use_gpu=use_gpu,
+            blender_bin=blender_bin,
+        )
+        if receipt_path is not None:
+            rp = Path(receipt_path).expanduser().resolve()
+            rp.parent.mkdir(parents=True, exist_ok=True)
+            rp.write_text(json.dumps(envelope, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            envelope["receipt"] = str(rp)
+        if code != EXIT_OK:
+            msg = envelope.get("error", "")
+            err_code = envelope.get("code", "")
+            print(f"{envelope.get('status', 'error')}  {err_code}: {msg}", file=sys.stderr)
+        return code, envelope
+
     pipeline = list(ops)
     if save_out is not None:
-        pipeline.append({"op": "io.save_blend", "path": str(save_out), "pack_resources": bool(pack_resources)})
+        pipeline.append(
+            {
+                "op": "io.save_blend",
+                "path": str(save_out),
+                "pack_resources": bool(pack_resources),
+                "compress": bool(compress),
+            }
+        )
 
     with tempfile.TemporaryDirectory(prefix="meshwright_scene_") as tmp:
         tmp_dir = Path(tmp)
@@ -687,7 +745,7 @@ def _execute_ops(
         )
         payload = json.loads(result_file.read_text(encoding="utf-8")) if result_file.is_file() else {}
 
-    envelope: dict[str, Any] = {
+    envelope = {
         "status": payload.get("status", run_res.status),
         "blender_version": run_res.blender_version,
         "log_path": run_res.log_path,
@@ -732,8 +790,8 @@ def add_arguments(parser) -> None:
     verbs.add_argument("--json", action="store_true")
 
     # 2. info
-    info = sub.add_parser("info", help="inspect a .blend file (objects, cameras, lights, materials, timeline, render)")
-    info.add_argument("blend", type=Path)
+    info = sub.add_parser("info", help="inspect a .blend file (or '-' for the warm daemon's in-memory scene)")
+    info.add_argument("blend", nargs="?", type=Path, help=".blend file or '-' for live session")
     info.add_argument("--detailed", action="store_true", help="include world bounding boxes for every object")
     info.add_argument("--out", type=Path, help="write full JSON report to this file")
     _add_runner_flags(info)
@@ -831,7 +889,7 @@ def add_arguments(parser) -> None:
     obj.add_argument("--render-vis", choices=("show", "hide"))
     obj.add_argument("--collection")
     obj.add_argument("--params", help="extra JSON dict for create")
-    obj.add_argument("--out", type=Path, required=True, help="save modified .blend")
+    obj.add_argument("--out", type=Path, help="save modified .blend (optional with --session / '-')")
     _add_runner_flags(obj)
 
     # 7. light shortcut
@@ -851,7 +909,7 @@ def add_arguments(parser) -> None:
     lt.add_argument("--hdri", type=Path, help="world HDRI image path")
     lt.add_argument("--hdri-rotation", type=float, default=0.0)
     lt.add_argument("--volume-density", type=float, help="world volume scatter density")
-    lt.add_argument("--out", type=Path, required=True, help="save modified .blend")
+    lt.add_argument("--out", type=Path, help="save modified .blend (optional with --session / '-')")
     _add_runner_flags(lt)
 
     # 8. material shortcut
@@ -867,7 +925,7 @@ def add_arguments(parser) -> None:
     mat.add_argument("--emission-strength", type=float)
     mat.add_argument("--textures", help='JSON map e.g. \'{"base_color":"a.png","normal":"n.png"}\'')
     mat.add_argument("--slot", type=int)
-    mat.add_argument("--out", type=Path, required=True, help="save modified .blend")
+    mat.add_argument("--out", type=Path, help="save modified .blend (optional with --session / '-')")
     _add_runner_flags(mat)
 
     # 9. modifier shortcut
@@ -881,7 +939,7 @@ def add_arguments(parser) -> None:
     mod.add_argument("--name", help="modifier name")
     mod.add_argument("--props", help="JSON dict of modifier properties")
     mod.add_argument("--apply-now", action="store_true", help="apply immediately after adding")
-    mod.add_argument("--out", type=Path, required=True, help="save modified .blend")
+    mod.add_argument("--out", type=Path, help="save modified .blend (optional with --session / '-')")
     _add_runner_flags(mod)
 
     # 10. animate shortcut
@@ -903,7 +961,7 @@ def add_arguments(parser) -> None:
     ani.add_argument("--constraint-target", help="constraint target object name")
     ani.add_argument("--name", help="marker or constraint name")
     ani.add_argument("--camera", help="camera to bind to marker")
-    ani.add_argument("--out", type=Path, required=True, help="save modified .blend")
+    ani.add_argument("--out", type=Path, help="save modified .blend (optional with --session / '-')")
     _add_runner_flags(ani)
 
     # 11. convert shortcut
@@ -915,6 +973,20 @@ def add_arguments(parser) -> None:
     conv.add_argument("--objects", nargs="+", help="export only these object names")
     conv.add_argument("--pack", action="store_true", help="pack resources when saving .blend")
     _add_runner_flags(conv)
+
+    # 12. save (checkpoint the warm daemon's in-memory scene to .blend)
+    sv = sub.add_parser("save", help="save the warm daemon's in-memory scene to a .blend file")
+    sv.add_argument("out", type=Path)
+    sv.add_argument("--pack", action="store_true", help="pack external images into the .blend")
+    sv.add_argument("--compress", action="store_true", help="enable .blend zstd compression")
+    _add_runner_flags(sv)
+
+    # 13. daemon management
+    dm = sub.add_parser("daemon", help="manage the persistent warm headless Blender worker (start/status/stop)")
+    dm.add_argument("op", choices=("start", "status", "stop"))
+    dm.add_argument("--blend", type=Path, help="preload this .blend into memory on start")
+    dm.add_argument("--idle-timeout", type=float, default=DEFAULT_IDLE_TIMEOUT, help="idle auto-exit seconds")
+    dm.add_argument("--blender", type=Path, help="Blender executable")
 
 
 def _cmd_verbs(args) -> int:
@@ -936,13 +1008,16 @@ def _cmd_verbs(args) -> int:
 
 
 def _cmd_info(args) -> int:
+    in_session = args.session or args.blend is None or str(args.blend) == "-"
     code, env = _execute_ops(
         [{"op": "scene.info", "detailed": bool(args.detailed)}],
         blend_file=args.blend,
+        session=in_session,
         blender_bin=args.blender,
         timeout=args.timeout,
         use_gpu=args.gpu,
         out_dir=args.out_dir,
+        no_daemon=args.no_daemon,
     )
     if code == EXIT_OK and env.get("steps"):
         info = env["steps"][0]["result"]
@@ -970,6 +1045,7 @@ def _cmd_apply(args) -> int:
     code, env = _execute_ops(
         ops,
         blend_file=args.blend,
+        session=args.session,
         save_out=args.out,
         pack_resources=args.pack,
         receipt_path=args.receipt,
@@ -977,6 +1053,7 @@ def _cmd_apply(args) -> int:
         timeout=args.timeout,
         use_gpu=args.gpu,
         out_dir=args.out_dir,
+        no_daemon=args.no_daemon,
     )
     print(json.dumps(env, ensure_ascii=False, separators=(",", ":")))
     return code
@@ -1104,11 +1181,13 @@ def _cmd_camera(args) -> int:
     code, env = _execute_ops(
         ops,
         blend_file=args.blend,
+        session=args.session,
         save_out=args.out,
         blender_bin=args.blender,
         timeout=args.timeout,
         use_gpu=args.gpu or bool(args.render),
         out_dir=args.out_dir,
+        no_daemon=args.no_daemon,
     )
     print(json.dumps(env, ensure_ascii=False, separators=(",", ":")))
     return code
@@ -1154,10 +1233,12 @@ def _cmd_render(args) -> int:
     code, env = _execute_ops(
         [step],
         blend_file=args.blend,
+        session=args.session,
         blender_bin=args.blender,
         timeout=args.timeout,
         use_gpu=args.gpu or (args.engine in (None, "cycles", "eevee")),
         out_dir=args.out_dir,
+        no_daemon=args.no_daemon,
     )
     print(json.dumps(env, ensure_ascii=False, separators=(",", ":")))
     return code
@@ -1230,14 +1311,18 @@ def _cmd_object(args) -> int:
             raise CheckError("MISSING_NAME", "--name is required", "blocked")
         step = {"op": "object.shade", "name": args.name, "smooth": args.smooth}
 
+    if args.out is None and not (args.session or (args.blend is not None and str(args.blend) == "-")):
+        raise CheckError("MISSING_OUT", "--out is required unless using --session or '-'", "blocked")
     code, env = _execute_ops(
         [step],
         blend_file=args.blend,
+        session=args.session,
         save_out=args.out,
         blender_bin=args.blender,
         timeout=args.timeout,
         use_gpu=args.gpu,
         out_dir=args.out_dir,
+        no_daemon=args.no_daemon,
     )
     print(json.dumps(env, ensure_ascii=False, separators=(",", ":")))
     return code
@@ -1274,14 +1359,18 @@ def _cmd_light(args) -> int:
         if args.size_y is not None:
             step["size_y"] = args.size_y
 
+    if args.out is None and not (args.session or (args.blend is not None and str(args.blend) == "-")):
+        raise CheckError("MISSING_OUT", "--out is required unless using --session or '-'", "blocked")
     code, env = _execute_ops(
         [step],
         blend_file=args.blend,
+        session=args.session,
         save_out=args.out,
         blender_bin=args.blender,
         timeout=args.timeout,
         use_gpu=args.gpu,
         out_dir=args.out_dir,
+        no_daemon=args.no_daemon,
     )
     print(json.dumps(env, ensure_ascii=False, separators=(",", ":")))
     return code
@@ -1317,14 +1406,18 @@ def _cmd_material(args) -> int:
             assign["slot_index"] = args.slot
         ops.append(assign)
 
+    if args.out is None and not (args.session or (args.blend is not None and str(args.blend) == "-")):
+        raise CheckError("MISSING_OUT", "--out is required unless using --session or '-'", "blocked")
     code, env = _execute_ops(
         ops,
         blend_file=args.blend,
+        session=args.session,
         save_out=args.out,
         blender_bin=args.blender,
         timeout=args.timeout,
         use_gpu=args.gpu,
         out_dir=args.out_dir,
+        no_daemon=args.no_daemon,
     )
     print(json.dumps(env, ensure_ascii=False, separators=(",", ":")))
     return code
@@ -1349,14 +1442,18 @@ def _cmd_modifier(args) -> int:
             raise CheckError("MISSING_NAME", "--name is required for modifier apply/remove", "blocked")
         step = {"op": f"modifier.{args.op}", "object_name": args.object_name, "name": args.name}
 
+    if args.out is None and not (args.session or (args.blend is not None and str(args.blend) == "-")):
+        raise CheckError("MISSING_OUT", "--out is required unless using --session or '-'", "blocked")
     code, env = _execute_ops(
         [step],
         blend_file=args.blend,
+        session=args.session,
         save_out=args.out,
         blender_bin=args.blender,
         timeout=args.timeout,
         use_gpu=args.gpu,
         out_dir=args.out_dir,
+        no_daemon=args.no_daemon,
     )
     print(json.dumps(env, ensure_ascii=False, separators=(",", ":")))
     return code
@@ -1412,14 +1509,18 @@ def _cmd_animate(args) -> int:
         if args.camera:
             step["camera"] = args.camera
 
+    if args.out is None and not (args.session or (args.blend is not None and str(args.blend) == "-")):
+        raise CheckError("MISSING_OUT", "--out is required unless using --session or '-'", "blocked")
     code, env = _execute_ops(
         [step],
         blend_file=args.blend,
+        session=args.session,
         save_out=args.out,
         blender_bin=args.blender,
         timeout=args.timeout,
         use_gpu=args.gpu,
         out_dir=args.out_dir,
+        no_daemon=args.no_daemon,
     )
     print(json.dumps(env, ensure_ascii=False, separators=(",", ":")))
     return code
@@ -1447,13 +1548,45 @@ def _cmd_convert(args) -> int:
     code, env = _execute_ops(
         ops,
         blend_file=blend_in,
+        session=args.session,
         blender_bin=args.blender,
         timeout=args.timeout,
         use_gpu=args.gpu,
         out_dir=args.out_dir,
+        no_daemon=args.no_daemon,
     )
     print(json.dumps(env, ensure_ascii=False, separators=(",", ":")))
     return code
+
+
+def _cmd_save(args) -> int:
+    code, env = _execute_ops(
+        [],
+        session=True,
+        save_out=args.out,
+        pack_resources=args.pack,
+        compress=args.compress,
+        blender_bin=args.blender,
+        timeout=args.timeout,
+        use_gpu=args.gpu,
+        no_daemon=args.no_daemon,
+    )
+    print(json.dumps(env, ensure_ascii=False, separators=(",", ":")))
+    return code
+
+
+def _cmd_daemon(args) -> int:
+    if args.op == "status":
+        res = daemon_status()
+        print(json.dumps(res, ensure_ascii=False, separators=(",", ":")))
+        return EXIT_OK
+    if args.op == "stop":
+        res = stop_daemon()
+        print(json.dumps(res, ensure_ascii=False, separators=(",", ":")))
+        return EXIT_OK
+    res = start_daemon(blender_bin=args.blender, idle_timeout=args.idle_timeout, blend_file=args.blend)
+    print(json.dumps(res, ensure_ascii=False, separators=(",", ":")))
+    return EXIT_OK if res.get("ok") else EXIT_BLOCKED
 
 
 def main(args) -> int:
@@ -1469,6 +1602,8 @@ def main(args) -> int:
         "modifier": _cmd_modifier,
         "animate": _cmd_animate,
         "convert": _cmd_convert,
+        "save": _cmd_save,
+        "daemon": _cmd_daemon,
     }
     try:
         return dispatch[args.action](args)

@@ -102,7 +102,7 @@ def export_asset(
 
     if kind == "blend":
         return save_blend(
-            dst, pack_resources=bool(kw.get("pack_resources", False)), compress=bool(kw.get("compress", True))
+            dst, pack_resources=bool(kw.get("pack_resources", False)), compress=bool(kw.get("compress", False))
         )
 
     sel_objs = [_require_object(n) for n in objects] if objects else None
@@ -148,7 +148,7 @@ def save_blend(
     path: str | Path,
     *,
     pack_resources: bool = False,
-    compress: bool = True,
+    compress: bool = False,
 ) -> dict[str, Any]:
     """Save the current Blender scene to a .blend file (optionally packing external textures)."""
     import bpy

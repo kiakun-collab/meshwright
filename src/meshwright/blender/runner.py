@@ -209,16 +209,52 @@ def resolve_blender_binary(explicit: str | Path | None = None) -> Path:
     return Path("blender")
 
 
+def _version_cache_path() -> Path:
+    return _cache_dir() / "blender_version_cache.json"
+
+
+def _read_disk_version(key: str) -> str | None:
+    try:
+        data = json.loads(_version_cache_path().read_text(encoding="utf-8"))
+        val = data.get(key)
+        return val if isinstance(val, str) and val else None
+    except (OSError, ValueError, TypeError):
+        return None
+
+
+def _write_disk_version(key: str, version: str) -> None:
+    path = _version_cache_path()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                data = {}
+        except (OSError, ValueError):
+            data = {}
+        data[key] = version
+        path.write_text(json.dumps(data), encoding="utf-8")
+    except OSError:
+        pass
+
+
 def detect_blender_version(binary: Path) -> str | None:
-    """Return the Blender version string (e.g. ``'5.2.2'``); cached by path and mtime."""
+    """Return the Blender version string (e.g. ``'5.2.2'``); cached in memory and on disk by path, mtime and size."""
     resolved = binary.resolve() if binary.exists() else binary
     try:
-        mtime = resolved.stat().st_mtime_ns
+        st = resolved.stat()
+        mtime, size = st.st_mtime_ns, st.st_size
     except OSError:
         return None
     cache_key = (str(resolved), mtime)
     if cache_key in _VERSION_CACHE:
         return _VERSION_CACHE[cache_key]
+
+    disk_key = f"{resolved}|{mtime}|{size}"
+    cached = _read_disk_version(disk_key)
+    if cached is not None:
+        _VERSION_CACHE[cache_key] = cached
+        return cached
 
     version: str | None = None
     info = resolved.parent.parent / "Info.plist"  # macOS app bundle fast path
@@ -244,6 +280,8 @@ def detect_blender_version(binary: Path) -> str | None:
             version = None
 
     _VERSION_CACHE[cache_key] = version
+    if version is not None:
+        _write_disk_version(disk_key, version)
     return version
 
 

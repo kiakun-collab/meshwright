@@ -20,6 +20,9 @@ _ENGINE_ALIASES = {
 }
 
 
+_CYCLES_DEVICE_CACHE: dict[str, str] = {}
+
+
 def _enable_cycles_device(scene: Any, device: str = "AUTO") -> str:
     import bpy
 
@@ -27,6 +30,11 @@ def _enable_cycles_device(scene: Any, device: str = "AUTO") -> str:
     if dev == "CPU":
         scene.cycles.device = "CPU"
         return "CPU"
+    cached = _CYCLES_DEVICE_CACHE.get(dev)
+    if cached is not None:
+        scene.cycles.device = "CPU" if cached == "CPU" else "GPU"
+        scene.render.use_persistent_data = True
+        return cached
     try:
         prefs = bpy.context.preferences.addons["cycles"].preferences
         prefs.refresh_devices()
@@ -38,10 +46,13 @@ def _enable_cycles_device(scene: Any, device: str = "AUTO") -> str:
                 for d in prefs.devices:
                     d.use = d.type == backend
                 scene.cycles.device = "GPU"
+                scene.render.use_persistent_data = True
+                _CYCLES_DEVICE_CACHE[dev] = backend
                 return backend
     except Exception:
         pass
     scene.cycles.device = "CPU"
+    _CYCLES_DEVICE_CACHE[dev] = "CPU"
     return "CPU"
 
 

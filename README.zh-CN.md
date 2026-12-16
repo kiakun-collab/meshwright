@@ -73,6 +73,8 @@ mw scene camera scene.blend --dolly 0.8 --pan 10 --aim Hero --out moved.blend --
 mw scene render scene.blend --out out.png --engine cycles --samples 32 --gpu
 mw scene apply scene.blend --spec ops.json --out out.blend --receipt receipt.json   # 一次启动执行整套多步管线
 mw scene convert model.blend model.glb # 跨格式互转 BLEND/GLB/FBX/OBJ/STL/PLY/USD/Alembic
+mw scene daemon start --blend scene.blend   # 常驻无头 Blender 守护进程（默认自动启用，空闲自动退出；用 '-' 内存会话毫秒级连续操作）
+mw scene camera - --dolly 0.5 --pan 10      # 直接在常驻内存中运镜，最后 `mw scene save out.blend` 落盘
 
 mw blender doctor                      # 会用哪个 Blender、什么版本、能不能用（Windows 自动发现 5.x 版本目录）
 mw blender new work/fix.py             # 从模板生成脚本：导入 GLB → 你的修改 → 导出并回读核对

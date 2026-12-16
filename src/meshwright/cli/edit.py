@@ -13,8 +13,6 @@ from pathlib import Path
 from time import perf_counter
 
 from meshwright.errors import CheckError
-from meshwright.glb.diff import compare
-from meshwright.glb.edit import Edit
 from meshwright.jsonio import read
 from meshwright.receipt import hashes, output_available, write_receipt
 from meshwright.result import status_to_exit_code
@@ -85,6 +83,9 @@ def add_arguments(parser):
 
 def run(operation, source, spec_path, out):
     """Apply one operation. Returns the receipt dict. Raises nothing for input problems."""
+    from meshwright.glb.diff import compare
+    from meshwright.glb.edit import Edit
+
     started = perf_counter()
     channels, apply, _, _ = OPERATIONS[operation]
     command = f"edit {operation}"

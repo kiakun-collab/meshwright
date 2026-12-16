@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 import pytest
 
@@ -14,6 +15,16 @@ from meshwright.result import EXIT_BLOCKED, EXIT_OK
 
 _ENV_OK, _, _ENV_REASON, _, _ = runner.check_environment()
 requires_blender = pytest.mark.skipif(not _ENV_OK, reason=_ENV_REASON or "a Blender 5.x executable is required")
+
+
+@pytest.fixture(autouse=True)
+def _isolated_daemon_state(tmp_path, monkeypatch):
+    from meshwright.blender.daemon import stop_daemon
+
+    state_file = tmp_path / "test_scene_daemon.json"
+    monkeypatch.setenv("MESHWRIGHT_DAEMON_STATE", str(state_file))
+    yield
+    stop_daemon(state_file)
 
 
 def test_verb_catalog_matches_scene_engine():
@@ -489,3 +500,56 @@ def test_scene_cli_shortcuts_camera_render_convert_and_info(tmp_path, capsys):
         == EXIT_BLOCKED
     )
     capsys.readouterr()
+
+
+@pytest.mark.blender
+@requires_blender
+def test_warm_daemon_session_cache_and_shape_keys(tmp_path, monkeypatch, capsys):
+    """Verify persistent warm Blender daemon: start, in-memory '-' session, save, cache hit, shape_key and stop."""
+    from meshwright.blender.daemon import exec_via_daemon, stop_daemon
+
+    state_file = tmp_path / "daemon.json"
+    monkeypatch.setenv("MESHWRIGHT_DAEMON_STATE", str(state_file))
+    humanoid = Path(__file__).resolve().parent / "data" / "humanoid.glb"
+    saved = tmp_path / "session_out.blend"
+
+    try:
+        assert mw_main(["scene", "daemon", "start", "--idle-timeout", "60"]) == EXIT_OK
+        started = json.loads(capsys.readouterr().out)
+        assert started["ok"] and started["running"]
+
+        # Build & mutate purely in RAM via '-' session (no disk I/O between steps).
+        assert mw_main(["scene", "object", "-", "create", "--kind", "cube", "--name", "WarmBox"]) == EXIT_OK
+        capsys.readouterr()
+        assert mw_main(["scene", "camera", "-", "--create", "--name", "WarmCam", "--frame", "WarmBox"]) == EXIT_OK
+        capsys.readouterr()
+        assert mw_main(["scene", "camera", "-", "--dolly", "0.25", "--pan", "5"]) == EXIT_OK
+        move_env = json.loads(capsys.readouterr().out)
+        assert move_env["daemon"] is True and move_env["cache_hit"] is True
+
+        assert mw_main(["scene", "save", str(saved)]) == EXIT_OK
+        capsys.readouterr()
+        assert saved.is_file() and saved.stat().st_size > 0
+
+        # Subsequent file-backed command on the exact file we just saved hits the in-memory cache (0ms load).
+        assert mw_main(["scene", "info", str(saved)]) == EXIT_OK
+        info = json.loads(capsys.readouterr().out)
+        assert info["active_camera"] == "WarmCam"
+
+        # Verify shape_key.set on imported humanoid.glb (`Head` mesh).
+        code, env = exec_via_daemon(
+            [
+                {"op": "io.import", "path": str(humanoid), "clear_scene": True},
+                {"op": "shape_key.set", "object_name": "Head", "key_name": "smile", "value": 0.6, "frame": 1},
+            ]
+        )
+        assert code == EXIT_OK and env["steps"][1]["result"]["value"] == 0.6
+
+        assert mw_main(["scene", "daemon", "status"]) == EXIT_OK
+        st = json.loads(capsys.readouterr().out)
+        assert st["running"] and st["requests_served"] >= 5
+
+        assert mw_main(["scene", "daemon", "stop"]) == EXIT_OK
+        assert json.loads(capsys.readouterr().out)["stopped"] is True
+    finally:
+        stop_daemon(state_file)

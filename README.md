@@ -87,6 +87,8 @@ mw scene camera scene.blend --dolly 0.8 --pan 10 --aim Hero --out moved.blend --
 mw scene render scene.blend --out out.png --engine cycles --samples 32 --gpu
 mw scene apply scene.blend --spec ops.json --out out.blend --receipt receipt.json   # multi-step pipeline in one Blender boot
 mw scene convert model.blend model.glb # convert across BLEND/GLB/FBX/OBJ/STL/PLY/USD/Alembic
+mw scene daemon start --blend scene.blend   # warm headless worker (auto-started by default; '-' edits in RAM in milliseconds)
+mw scene camera - --dolly 0.5 --pan 10      # instant in-memory edit on the warm worker, then `mw scene save out.blend`
 
 mw blender doctor                      # which Blender, which version, usable?
 mw blender new work/fix.py             # template: import GLB → your edit → export with read-back
